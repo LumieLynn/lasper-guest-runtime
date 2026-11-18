@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, dev]
+    tags: ['v[0-9]*']
   pull_request:
     branches: [main, dev]
 
@@ -53,19 +54,23 @@ jobs:
         run: cargo test -p ${{ matrix.package }} --doc --locked
 
   guest-runtime:
-    name: guest namespaces and ELF (${{ matrix.target }})
+    name: guest namespaces and release binaries (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             build-alias: build-guest-runtime-x86-64
-          - target: aarch64-unknown-linux-musl
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             build-alias: build-guest-runtime-aarch64
+    env:
+      RUNTIME_BINARY: target/${{ matrix.target }}/guest-runtime/lasper-guest-runtime
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
@@ -80,6 +85,8 @@ jobs:
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+      - name: Test workspace with unified features
+        run: cargo test --workspace --locked
       - name: Verify worker identity across user namespaces
         run: >-
           cargo test -p lasper-guest-host-transport --lib --locked
@@ -111,18 +118,80 @@ jobs:
       - name: Verify ELF entry and relocation protection
         run: >-
           cargo test -p lasper-guest-runtime --test entry --locked
-          -- --binary target/${{ matrix.target }}/guest-runtime/lasper-guest-runtime
+          -- --binary "$RUNTIME_BINARY"
+      - name: Verify ELF entry and relocation protection as root
+        run: >-
+          cargo test -p lasper-guest-runtime --test entry --locked
+          -- --sudo --binary "$RUNTIME_BINARY"
       - name: Verify broker and standalone ELF in a user namespace
         run: >-
           cargo test -p lasper-guest-runtime --test broker --locked
-          -- --ignored --binary target/${{ matrix.target }}/guest-runtime/lasper-guest-runtime
+          -- --ignored --binary "$RUNTIME_BINARY"
       - name: Verify broker as root
         run: cargo test -p lasper-guest-runtime --test broker --locked -- --sudo
       - name: Verify wrapper handoff in a user namespace
         run: >-
           cargo test -p lasper-guest-runtime --test wrapper --locked
-          -- --binary target/${{ matrix.target }}/guest-runtime/lasper-guest-runtime
+          -- --binary "$RUNTIME_BINARY"
       - name: Verify wrapper handoff and PID 1 init entry as root
         run: >-
           cargo test -p lasper-guest-runtime --test wrapper --locked
-          -- --sudo --pid1 --binary target/${{ matrix.target }}/guest-runtime/lasper-guest-runtime
+          -- --sudo --pid1 --binary "$RUNTIME_BINARY"
+      - name: Build and smoke-test the static host client
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          cargo build -p lasper-guest-test-client --release --locked --target ${{ matrix.target }}
+          client=target/${{ matrix.target }}/release/lasper-guest-test-client
+          program_headers=$(readelf --program-headers --wide "$client")
+          dynamic=$(readelf --dynamic --wide "$client")
+          if grep -Eq 'INTERP|NEEDED' <<<"$program_headers"$'\n'"$dynamic"; then
+            echo "Host client has dynamic dependencies" >&2
+            exit 1
+          fi
+          "$client" --help
+          "$client" exec --help
+          "$client" shell --help
+      - name: Package verified binaries
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        run: >-
+          bash .github/scripts/package-release.sh
+          ${{ matrix.target }} "${{ github.sha }}" "${{ runner.temp }}/release"
+      - name: Upload Linux bundle
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        uses: actions/upload-artifact@v4
+        with:
+          name: lasper-guest-runtime-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [fmt, package, guest-runtime]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lasper-guest-runtime-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Publish bundles
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum --check --strict ./*.sha256
+          options=()
+          if [[ "$TAG" == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$TAG" --verify-tag --title "$TAG" \
+            --notes "Choose the Linux bundle for your architecture. Each archive includes the guest runtime, host client, and setup guide." \
+            "${options[@]}" ./*.tar.gz ./*.sha256

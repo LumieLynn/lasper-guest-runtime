@@ -6,18 +6,27 @@ Inside the container, the broker is the long-running guest runtime process. It l
 
 On the host, the client looks up the container through machined and locates the broker socket relative to a pinned handle to the guest root. It does not enter the container's namespaces. The host needs systemd, machined, and a system bus, while the guest does not need D-Bus. The `Boot=yes` setup described here preserves the image's original `/sbin/init`; it is intended for rootfs images without an existing systemd installation.
 
-## Building
+## Getting the executables
 
-Build the runtime and client from the repository root:
+For a prebuilt bundle, extract the archive for your architecture and set the paths from inside the extracted directory:
 
 ```sh
+RUNTIME="$(realpath ./lasper-guest-runtime)"
+CLIENT="$(realpath ./lasper-guest-test-client)"
+ROOTFS=/absolute/path/to/test-rootfs
+```
+
+To build from source, run these commands from the repository root:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
 cargo build-guest-runtime-x86-64
 cargo build -p lasper-guest-test-client --locked
 ```
 
-On an aarch64 host, use `cargo build-guest-runtime-aarch64`. In the runtime output path below, replace `x86_64-unknown-linux-musl` with `aarch64-unknown-linux-musl`. The runtime binary must match the guest's architecture.
+On an aarch64 host, install `aarch64-unknown-linux-musl` with rustup and use `cargo build-guest-runtime-aarch64`. In the runtime output path below, replace `x86_64-unknown-linux-musl` with `aarch64-unknown-linux-musl`. The runtime binary must match the guest's architecture.
 
-The examples below use x86_64. In a host terminal, set the paths to both executables and replace `ROOTFS` with the location of your test rootfs. Use a disposable copy to keep the original image intact.
+For a source build, set the paths to both executables in a host terminal. These paths are for x86_64.
 
 ```sh
 RUNTIME="$(realpath target/x86_64-unknown-linux-musl/guest-runtime/lasper-guest-runtime)"
@@ -25,7 +34,7 @@ CLIENT="$(realpath target/debug/lasper-guest-test-client)"
 ROOTFS=/absolute/path/to/test-rootfs
 ```
 
-If you use a second terminal for the client, set `CLIENT` in that terminal too. The examples use `lasper-test` as the registered machine name; substitute your container's name when testing an existing machine.
+Set `ROOTFS` to the location of a disposable copy of your test rootfs. If you use a second terminal for the client, set `CLIENT` in that terminal too. The examples use `lasper-test` as the registered machine name. Substitute your container's name when testing an existing machine.
 
 Run `"$CLIENT" --help` for a command overview, or `"$CLIENT" exec --help` and `"$CLIENT" shell --help` for each command's arguments. The runtime also provides `--help` and `wrap --help`. None of these help commands require a running container.
 
@@ -172,12 +181,12 @@ The client connects to `/var/opt/lasper/guest-exec.sock` by default. When testin
 
 After connecting to a shell with `Boot=yes`, inspect `readlink /proc/1/exe` and `/proc/1/cmdline` inside the guest to confirm that PID 1 is now the original init. The executable may be busybox on a BusyBox image, and Void's runit-init may go on to execute runit. The final command line does not have to keep showing `/sbin/init`. The `/var/opt/lasper` directory should be owned by root with mode 0700, and its socket and lock file should have mode 0600.
 
-If a connection fails, save the startup configuration, the client's stderr output, and its exit code. If the container is still running, collect host-side state with `collect-diagnostics.sh`:
+If a connection fails, save the startup configuration, the client's stderr output, and its exit code. If the container is still running, collect host-side state with `collect-diagnostics.sh`. From a source checkout, use `crates/guest-test-client/scripts/collect-diagnostics.sh` in place of the bundled script.
 
 ```sh
 # make sure you're in the project root.
 mkdir -p target/guest-runtime-test-logs
-sudo bash crates/guest-test-client/scripts/collect-diagnostics.sh \
+sudo bash ./collect-diagnostics.sh \
     lasper-test target/guest-runtime-test-logs/lasper-test-state.txt
 ```
 

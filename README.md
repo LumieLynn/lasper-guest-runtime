@@ -8,11 +8,26 @@ The two sides share the contract defined by `guest-protocol`: `guest-runtime` im
 
 The guest executable is a Linux static PIE with a custom `no_std` entry point, so it does not require a guest libc or dynamic loader.
 
+## Download
+
+[GitHub Releases](https://github.com/LumieLynn/lasper-guest-runtime/releases) provides Linux bundles for x86_64 and aarch64. Each archive contains the static guest runtime, the static host client, and the setup guide. Successful [main CI runs](https://github.com/LumieLynn/lasper-guest-runtime/actions/workflows/ci.yml?query=branch%3Amain) also provide bundles under **Artifacts**.
+
+Download the `.tar.gz` and matching `.sha256` for your architecture. Check and extract the archive from the download directory. This example uses x86_64.
+
+```sh
+sha256sum -c lasper-guest-runtime-linux-x86_64.tar.gz.sha256
+tar -xzf lasper-guest-runtime-linux-x86_64.tar.gz
+cd lasper-guest-runtime-linux-x86_64
+```
+
+Follow the [guest-test-client guide](crates/guest-test-client/README.md) from that directory.
+
 ## Build and test
 
 From the repository root, build the test client and x86_64 guest executable with:
 
 ```sh
+rustup target add x86_64-unknown-linux-musl
 cargo build -p lasper-guest-test-client --locked
 cargo build-guest-runtime-x86-64
 ```
