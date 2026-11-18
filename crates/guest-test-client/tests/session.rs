@@ -12,13 +12,13 @@ async fn output_eof_does_not_disable_stop_while_waiting_for_completion() {
     let completion = timeout(
         Duration::from_secs(1),
         observe(
+            SessionAction::WaitForExit,
             pending::<u8>(),
             async { 7 },
             async {
                 stop.await.unwrap();
             },
             drain,
-            false,
         ),
     )
     .await
@@ -29,27 +29,31 @@ async fn output_eof_does_not_disable_stop_while_waiting_for_completion() {
 
 #[tokio::test]
 async fn stop_and_start_rejection_both_close_concurrently_with_output() {
-    for already_closing in [false, true] {
+    for action in [SessionAction::WaitForExit, SessionAction::RequestCleanup] {
+        let (closing, cleanup_started) = oneshot::channel();
         let (drained, received) = oneshot::channel();
-        let closed = Cell::new(false);
         let close = async {
+            closing.send(()).unwrap();
             received.await.unwrap();
-            closed.set(true);
             9
         };
         let drain = async {
-            tokio::task::yield_now().await;
+            cleanup_started.await.unwrap();
             drained.send(()).unwrap();
             Ok(())
         };
+        let stop = async {
+            if action == SessionAction::RequestCleanup {
+                pending::<()>().await;
+            }
+        };
         let completion = timeout(
             Duration::from_secs(1),
-            observe(pending::<u8>(), close, async {}, drain, already_closing),
+            observe(action, pending::<u8>(), close, stop, drain),
         )
         .await
         .unwrap()
         .unwrap();
-        assert!(closed.get());
         assert_eq!(completion, 9);
     }
 }
@@ -58,13 +62,13 @@ async fn stop_and_start_rejection_both_close_concurrently_with_output() {
 async fn output_failure_requests_cleanup_before_returning_the_error() {
     let closed = Cell::new(false);
     let result = observe(
+        SessionAction::WaitForExit,
         pending::<()>(),
         async {
             closed.set(true);
         },
         pending::<()>(),
         async { anyhow::bail!("host output failed") },
-        false,
     )
     .await;
     assert!(closed.get());
@@ -75,6 +79,7 @@ async fn output_failure_requests_cleanup_before_returning_the_error() {
 async fn final_output_is_drained_after_completion() {
     let drained = Cell::new(false);
     let result = observe(
+        SessionAction::WaitForExit,
         async { 3 },
         pending::<u8>(),
         pending::<()>(),
@@ -83,7 +88,6 @@ async fn final_output_is_drained_after_completion() {
             drained.set(true);
             Ok(())
         },
-        false,
     )
     .await
     .unwrap();

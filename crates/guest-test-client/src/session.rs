@@ -38,12 +38,18 @@ impl StopSignals {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionAction {
+    WaitForExit,
+    RequestCleanup,
+}
+
 pub async fn observe<T>(
+    mut action: SessionAction,
     wait: impl Future<Output = T>,
     close: impl Future<Output = T>,
     stop: impl Future<Output = ()>,
     drain: impl Future<Output = Result<()>>,
-    mut closing: bool,
 ) -> Result<T> {
     tokio::pin!(wait, close, stop, drain);
     let mut drained = false;
@@ -54,12 +60,12 @@ pub async fn observe<T>(
                 drained = true;
                 if let Err(error) = result {
                     output_error = Some(error);
-                    closing = true;
+                    action = SessionAction::RequestCleanup;
                 }
             }
-            completion = &mut wait, if !closing => break completion,
-            completion = &mut close, if closing => break completion,
-            _ = &mut stop, if !closing => closing = true,
+            completion = &mut wait, if action == SessionAction::WaitForExit => break completion,
+            completion = &mut close, if action == SessionAction::RequestCleanup => break completion,
+            _ = &mut stop, if action == SessionAction::WaitForExit => action = SessionAction::RequestCleanup,
         }
     };
     if let Some(error) = output_error {

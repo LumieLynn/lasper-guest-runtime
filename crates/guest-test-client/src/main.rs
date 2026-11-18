@@ -12,6 +12,7 @@ use lasper_guest_host_transport::{
     StartOptions, StartOutcome, Stdio,
 };
 use lasper_guest_protocol::{FeatureSet, TerminalSize};
+use session::SessionAction;
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::time::{Duration, Instant};
 
@@ -82,14 +83,13 @@ async fn run(args: args::Args) -> Result<u8> {
             }
         }
     };
-    let completion = session::observe(
-        session.wait(),
-        session.close(),
-        stop.recv(),
-        drain,
-        !accepted,
-    )
-    .await;
+    let action = if accepted {
+        SessionAction::WaitForExit
+    } else {
+        SessionAction::RequestCleanup
+    };
+    let completion =
+        session::observe(action, session.wait(), session.close(), stop.recv(), drain).await;
     let Some(start) = start else {
         let snapshot = session.snapshot();
         return outcome::interrupted_start(
