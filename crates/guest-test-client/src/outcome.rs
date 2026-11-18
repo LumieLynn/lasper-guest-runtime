@@ -1,7 +1,35 @@
-use anyhow::{bail, Result};
-use lasper_guest_protocol::{ExitReason, ExitReport, ExitStatus};
+use anyhow::{bail, Context, Result};
+use lasper_guest_host_transport::{Completion, StartSubmission};
+use lasper_guest_protocol::{ExecutionStatus, ExitReason, ExitReport, ExitStatus};
 
-pub fn exit_status(report: ExitReport) -> Result<u8> {
+pub fn interrupted_start(
+    status: Result<u8>,
+    submission: StartSubmission,
+    execution: Option<ExecutionStatus>,
+) -> Result<u8> {
+    match (submission, execution) {
+        (
+            StartSubmission::Unconfirmed,
+            None | Some(ExecutionStatus::Starting | ExecutionStatus::Unknown),
+        ) => {
+            status.context("Start was interrupted before acknowledgement; the command may have run")
+        }
+        _ => status,
+    }
+}
+
+pub fn completion_status(completion: Completion) -> Result<u8> {
+    if let Some(error) = completion.error {
+        bail!("session observation failed: {error}");
+    }
+    exit_status(
+        completion
+            .report
+            .context("session ended without a final exit report")?,
+    )
+}
+
+fn exit_status(report: ExitReport) -> Result<u8> {
     if let Some(status) = report.command_exit() {
         return Ok(match status {
             ExitStatus::Exited(code) => code,

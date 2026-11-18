@@ -1,10 +1,42 @@
 use anyhow::{Context, Result};
-use std::future::Future;
+use std::{future::Future, io};
+use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::time::{timeout, Duration};
 
 // A held external writer must not keep this diagnostic client alive forever
 // after control observation has ended. This is an output drain budget only.
 const DRAIN_BUDGET: Duration = Duration::from_secs(1);
+
+pub struct StopSignals {
+    terminate: Signal,
+    interrupt: Option<Signal>,
+}
+
+impl StopSignals {
+    pub fn new(tty: bool) -> io::Result<Self> {
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            // In terminal mode Ctrl-C travels to the guest over the PTY.
+            interrupt: if tty {
+                None
+            } else {
+                Some(signal(SignalKind::interrupt())?)
+            },
+        })
+    }
+
+    pub async fn recv(&mut self) {
+        match &mut self.interrupt {
+            Some(interrupt) => tokio::select! {
+                _ = self.terminate.recv() => {},
+                _ = interrupt.recv() => {},
+            },
+            None => {
+                self.terminate.recv().await;
+            }
+        }
+    }
+}
 
 pub async fn observe<T>(
     wait: impl Future<Output = T>,

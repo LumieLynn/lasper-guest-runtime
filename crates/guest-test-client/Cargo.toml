@@ -16,4 +16,10 @@ tokio = { version = "1", features = ["io-util", "io-std", "macros", "net", "rt",
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }
 zbus = { version = "5.19", default-features = false, features = ["tokio", "p2p"] }
+
+[[test]]
+name = "startup_cancel"
+path = "tests/startup_cancel.rs"

@@ -344,6 +344,7 @@ dependencies = [
  "lasper-guest-host-transport",
  "lasper-guest-protocol",
  "libc",
+ "tempfile",
  "tokio",
  "zbus",
 ]

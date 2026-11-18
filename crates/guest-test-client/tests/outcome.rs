@@ -12,6 +12,32 @@ fn completed(reason: ExitReason, status: ExitStatus) -> ExitReport {
 }
 
 #[test]
+fn interrupted_start_preserves_a_known_exit_or_reports_uncertainty() {
+    let submission = StartSubmission::Unconfirmed;
+    let fast_exit = ExitReport::new(
+        ExecutionStatus::Unknown,
+        Some(ExitStatus::Exited(7)),
+        CleanupStatus::Complete,
+        ExitReason::WorkerExited,
+    )
+    .unwrap();
+    assert_eq!(
+        interrupted_start(
+            exit_status(fast_exit),
+            submission,
+            Some(fast_exit.execution())
+        )
+        .unwrap(),
+        7
+    );
+    let err =
+        interrupted_start(Err(anyhow::anyhow!("lost connection")), submission, None).unwrap_err();
+    let diagnostic = format!("{err:#}");
+    assert!(diagnostic.contains("the command may have run"));
+    assert!(diagnostic.contains("lost connection"));
+}
+
+#[test]
 fn command_exit_codes_are_preserved() {
     for code in [0, 1, 7, 125, 126, 127, 255] {
         assert_eq!(
