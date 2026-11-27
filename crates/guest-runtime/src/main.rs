@@ -122,18 +122,21 @@ unsafe extern "C" fn runtime_entry(initial_stack: *const usize) -> ! {
     }
     if argc >= 2 && unsafe { c_string_equals((*argv.add(1)).cast(), cli::WRAP_COMMAND) } {
         #[cfg(feature = "network-ipv4")]
-        let mut index = 2;
-        #[cfg(not(feature = "network-ipv4"))]
-        let index = 2;
-        #[cfg(feature = "network-ipv4")]
-        let mut mode = WrapperMode::Explicit;
-        #[cfg(not(feature = "network-ipv4"))]
-        let mode = WrapperMode::Explicit;
-        loop {
-            if index >= argc {
-                let _ = write_all(2, cli::WRAP_ERROR);
-                exit_group(FailureClass::Usage.exit_code());
+        let (index, mode) = {
+            let mut index = 2;
+            let mut mode = WrapperMode::Explicit;
+            while index < argc
+                && unsafe { c_string_equals((*argv.add(index)).cast(), cli::NETWORK_IPV4_ARGUMENT) }
+            {
+                mode = WrapperMode::WithNetwork;
+                index += 1;
             }
+            (index, mode)
+        };
+        #[cfg(not(feature = "network-ipv4"))]
+        let (index, mode) = (2, WrapperMode::Explicit);
+
+        if index < argc {
             let argument = unsafe { (*argv.add(index)).cast() };
             if unsafe { c_string_equals(argument, b"--") } {
                 if index + 1 >= argc {
@@ -156,15 +159,9 @@ unsafe extern "C" fn runtime_entry(initial_stack: *const usize) -> ! {
                     FailureClass::Io.exit_code()
                 });
             }
-            #[cfg(feature = "network-ipv4")]
-            if unsafe { c_string_equals(argument, cli::NETWORK_IPV4_ARGUMENT) } {
-                mode = WrapperMode::WithNetwork;
-                index += 1;
-                continue;
-            }
-            let _ = write_all(2, cli::WRAP_ERROR);
-            exit_group(FailureClass::Usage.exit_code());
         }
+        let _ = write_all(2, cli::WRAP_ERROR);
+        exit_group(FailureClass::Usage.exit_code());
     }
     if argc == 3 {
         let argument = unsafe { (*argv.add(1)).cast::<u8>() };

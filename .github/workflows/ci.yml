@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches: [main, dev]
-    tags: ['v[0-9]*']
   pull_request:
     branches: [main, dev]
 
@@ -185,44 +184,15 @@ jobs:
           "$client" exec --help
           "$client" shell --help
       - name: Package verified binaries
-        if: matrix.variant == 'standard' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        if: matrix.variant == 'standard' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: >-
           bash .github/scripts/package-release.sh
           ${{ matrix.target }} "${{ github.sha }}" "${{ runner.temp }}/release"
       - name: Upload Linux bundle
-        if: matrix.variant == 'standard' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        if: matrix.variant == 'standard' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: lasper-guest-runtime-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/release/*
           if-no-files-found: error
           compression-level: 0
-
-  release:
-    name: Publish GitHub release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [fmt, package, guest-runtime]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: lasper-guest-runtime-linux-*
-          path: dist
-          merge-multiple: true
-      - name: Publish bundles
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          cd dist
-          sha256sum --check --strict ./*.sha256
-          options=()
-          if [[ "$TAG" == *-* ]]; then
-            options+=(--prerelease)
-          fi
-          gh release create "$TAG" --verify-tag --title "$TAG" \
-            --notes "Choose the Linux bundle for your architecture. Each archive includes the guest runtime, host client, and setup guide." \
-            "${options[@]}" ./*.tar.gz ./*.sha256
