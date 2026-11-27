@@ -66,5 +66,7 @@ harness = false
 [[test]]
 name = "network-ipv4"
 path = "tests/network/main.rs"
+# The standalone runtime binary is supplied by the explicit test invocation.
+test = false
 harness = false
 required-features = ["network-ipv4"]
