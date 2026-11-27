@@ -7,6 +7,7 @@ publish = false
 
 [features]
 runtime-bin = []
+network-ipv4 = []
 
 [dependencies]
 lasper-guest-protocol = { path = "../guest-protocol" }
@@ -61,3 +62,9 @@ harness = false
 name = "wrapper"
 path = "tests/wrapper/main.rs"
 harness = false
+
+[[test]]
+name = "network-ipv4"
+path = "tests/network/main.rs"
+harness = false
+required-features = ["network-ipv4"]

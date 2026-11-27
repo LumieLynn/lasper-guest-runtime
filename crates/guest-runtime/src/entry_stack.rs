@@ -32,7 +32,7 @@ unsafe extern "C" {
 /// readable NUL-terminated string. Each string, including its terminator, must
 /// fit within one allocation and contain at most `isize::MAX` bytes.
 ///
-/// For `Wrapper`, `argv` and `envp` must point to readable, aligned arrays within
+/// The `argv` and `envp` pointers must point to readable, aligned arrays within
 /// single allocations, each ending in a null pointer. Every element before that
 /// terminator must point to a valid string as above. `argv[0]` must be present.
 ///
@@ -41,11 +41,25 @@ unsafe extern "C" {
 #[repr(C)]
 pub(super) enum Invocation {
     Broker(*const c_char),
+    #[cfg(feature = "network-ipv4")]
+    BrokerWithNetwork {
+        directory: *const c_char,
+        envp: *const *const c_char,
+    },
     Wrapper {
+        mode: WrapperMode,
         executable: *const c_char,
         argv: *const *const c_char,
         envp: *const *const c_char,
     },
+}
+
+#[repr(C)]
+pub(super) enum WrapperMode {
+    Explicit,
+    Init,
+    #[cfg(feature = "network-ipv4")]
+    WithNetwork,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -127,12 +141,23 @@ unsafe extern "C" fn broker_entry(invocation: *const Invocation) -> ! {
         Invocation::Broker(directory) => unsafe {
             lasper_guest_runtime::broker::run(CStr::from_ptr(*directory))
         },
+        #[cfg(feature = "network-ipv4")]
+        Invocation::BrokerWithNetwork { directory, envp } => unsafe {
+            lasper_guest_runtime::broker::run_with_network(CStr::from_ptr(*directory), *envp)
+        },
         Invocation::Wrapper {
+            mode,
             executable,
             argv,
             envp,
         } => unsafe {
-            lasper_guest_runtime::wrapper::run(
+            let run = match mode {
+                WrapperMode::Explicit => lasper_guest_runtime::wrapper::run,
+                WrapperMode::Init => lasper_guest_runtime::wrapper::run_init,
+                #[cfg(feature = "network-ipv4")]
+                WrapperMode::WithNetwork => lasper_guest_runtime::wrapper::run_with_network,
+            };
+            run(
                 lasper_guest_runtime::paths::RUNTIME_DIRECTORY,
                 CStr::from_ptr(*executable),
                 *argv,

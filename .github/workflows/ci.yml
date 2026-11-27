@@ -54,7 +54,7 @@ jobs:
         run: cargo test -p ${{ matrix.package }} --doc --locked
 
   guest-runtime:
-    name: guest namespaces and release binaries (${{ matrix.arch }})
+    name: guest namespaces and static binaries (${{ matrix.arch }}, ${{ matrix.variant }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -64,20 +64,33 @@ jobs:
           - arch: x86_64
             target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
+            variant: standard
             build-alias: build-guest-runtime-x86-64
           - arch: aarch64
             target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
+            variant: standard
             build-alias: build-guest-runtime-aarch64
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            variant: network-ipv4
+            build-alias: build-guest-runtime-x86-64-network-ipv4
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            variant: network-ipv4
+            build-alias: build-guest-runtime-aarch64-network-ipv4
     env:
       RUNTIME_BINARY: target/${{ matrix.target }}/guest-runtime/lasper-guest-runtime
+      RUNTIME_FEATURES: ${{ matrix.variant == 'network-ipv4' && 'lasper-guest-runtime/network-ipv4' || '' }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
       - run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: guest-runtime-${{ matrix.target }}
+          key: guest-runtime-${{ matrix.target }}-${{ matrix.variant }}
       - name: Enable namespace tests
         shell: bash
         run: |
@@ -85,22 +98,34 @@ jobs:
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+      - name: Install IPv4 test dependencies
+        if: matrix.variant == 'network-ipv4'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping mount python3 util-linux
       - name: Test workspace with unified features
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --features "$RUNTIME_FEATURES" --locked
+      - name: Lint the IPv4 runtime and its test targets
+        if: matrix.variant == 'network-ipv4'
+        run: >-
+          cargo clippy -p lasper-guest-runtime --all-targets --features network-ipv4
+          --locked -- -D warnings
       - name: Verify worker identity across user namespaces
         run: >-
-          cargo test -p lasper-guest-host-transport --lib --locked
+          cargo test -p lasper-guest-host-transport --lib --features "$RUNTIME_FEATURES" --locked
           child_user_namespace_maps_packet_and_proc_credentials -- --ignored
       - name: Verify host connections and sessions against a real broker
-        run: cargo test -p lasper-guest-host-transport --test broker --locked -- --ignored
+        run: >-
+          cargo test -p lasper-guest-host-transport --test broker --features "$RUNTIME_FEATURES"
+          --locked -- --ignored
       - name: Verify guest sessions in a user namespace
-        run: cargo test -p lasper-guest-runtime --test session --locked -- --ignored
+        run: cargo test -p lasper-guest-runtime --test session --features "$RUNTIME_FEATURES" --locked -- --ignored
       - name: Verify guest sessions and account switching as root
-        run: cargo test -p lasper-guest-runtime --test session --locked -- --sudo
+        run: cargo test -p lasper-guest-runtime --test session --features "$RUNTIME_FEATURES" --locked -- --sudo
       - name: Verify guest control loop in a user namespace
-        run: cargo test -p lasper-guest-runtime --test control --locked -- --ignored
+        run: cargo test -p lasper-guest-runtime --test control --features "$RUNTIME_FEATURES" --locked -- --ignored
       - name: Verify guest control loop as root
-        run: cargo test -p lasper-guest-runtime --test control --locked -- --sudo
+        run: cargo test -p lasper-guest-runtime --test control --features "$RUNTIME_FEATURES" --locked -- --sudo
       - name: Check static guest runtime binary
         run: >-
           cargo clippy
@@ -108,7 +133,7 @@ jobs:
           --profile guest-runtime
           --target ${{ matrix.target }}
           --bin lasper-guest-runtime
-          --features runtime-bin
+          --features "runtime-bin $RUNTIME_FEATURES"
           --locked
           -- -D warnings
       - name: Build static guest runtime
@@ -117,27 +142,33 @@ jobs:
         run: .github/scripts/verify-guest-runtime.sh ${{ matrix.target }} --run
       - name: Verify ELF entry and relocation protection
         run: >-
-          cargo test -p lasper-guest-runtime --test entry --locked
+          cargo test -p lasper-guest-runtime --test entry --features "$RUNTIME_FEATURES" --locked
           -- --binary "$RUNTIME_BINARY"
       - name: Verify ELF entry and relocation protection as root
         run: >-
-          cargo test -p lasper-guest-runtime --test entry --locked
+          cargo test -p lasper-guest-runtime --test entry --features "$RUNTIME_FEATURES" --locked
           -- --sudo --binary "$RUNTIME_BINARY"
       - name: Verify broker and standalone ELF in a user namespace
         run: >-
-          cargo test -p lasper-guest-runtime --test broker --locked
+          cargo test -p lasper-guest-runtime --test broker --features "$RUNTIME_FEATURES" --locked
           -- --ignored --binary "$RUNTIME_BINARY"
       - name: Verify broker as root
-        run: cargo test -p lasper-guest-runtime --test broker --locked -- --sudo
+        run: cargo test -p lasper-guest-runtime --test broker --features "$RUNTIME_FEATURES" --locked -- --sudo
       - name: Verify wrapper handoff in a user namespace
         run: >-
-          cargo test -p lasper-guest-runtime --test wrapper --locked
+          cargo test -p lasper-guest-runtime --test wrapper --features "$RUNTIME_FEATURES" --locked
           -- --binary "$RUNTIME_BINARY"
       - name: Verify wrapper handoff and PID 1 init entry as root
         run: >-
-          cargo test -p lasper-guest-runtime --test wrapper --locked
+          cargo test -p lasper-guest-runtime --test wrapper --features "$RUNTIME_FEATURES" --locked
           -- --sudo --pid1 --binary "$RUNTIME_BINARY"
+      - name: Verify host0 IPv4 and DHCPv4 in network namespaces
+        if: matrix.variant == 'network-ipv4'
+        run: >-
+          cargo test -p lasper-guest-runtime --features network-ipv4 --test network-ipv4 --locked
+          -- --sudo --binary "$RUNTIME_BINARY"
       - name: Build and smoke-test the static host client
+        if: matrix.variant == 'standard'
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
@@ -154,12 +185,12 @@ jobs:
           "$client" exec --help
           "$client" shell --help
       - name: Package verified binaries
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        if: matrix.variant == 'standard' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
         run: >-
           bash .github/scripts/package-release.sh
           ${{ matrix.target }} "${{ github.sha }}" "${{ runner.temp }}/release"
       - name: Upload Linux bundle
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        if: matrix.variant == 'standard' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
         uses: actions/upload-artifact@v4
         with:
           name: lasper-guest-runtime-linux-${{ matrix.arch }}

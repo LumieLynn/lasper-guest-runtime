@@ -542,18 +542,21 @@ const _: () = {
 };
 
 pub(crate) fn monotonic_ms() -> Result<u64, i32> {
+    clock_ms(CLOCK_MONOTONIC)
+}
+
+#[cfg(feature = "network-ipv4")]
+pub(crate) fn boottime_ms() -> Result<u64, i32> {
+    clock_ms(uapi::time::CLOCK_BOOTTIME)
+}
+
+fn clock_ms(clock: usize) -> Result<u64, i32> {
     let mut time = Timespec {
         seconds: 0,
         nanoseconds: 0,
     };
     // SAFETY: The kernel initializes the complete timespec on success.
-    result_or_errno(unsafe {
-        syscall2(
-            nr::CLOCK_GETTIME,
-            CLOCK_MONOTONIC,
-            &mut time as *mut _ as usize,
-        )
-    })?;
+    result_or_errno(unsafe { syscall2(nr::CLOCK_GETTIME, clock, &mut time as *mut _ as usize) })?;
     Ok((time.seconds as u64).saturating_mul(1000) + time.nanoseconds as u64 / 1_000_000)
 }
 

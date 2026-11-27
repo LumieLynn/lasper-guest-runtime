@@ -127,6 +127,11 @@ impl Listener {
         [self.socket.raw(), self.directory.raw(), self.lock.raw()]
     }
 
+    #[cfg(feature = "network-ipv4")]
+    pub(super) fn directory_and_lock(&self) -> (&Descriptor, &Descriptor) {
+        (&self.directory, &self.lock)
+    }
+
     pub(super) fn accept(&self) -> Result<Descriptor, i32> {
         loop {
             // Host authorization is enforced by the elevated client. This

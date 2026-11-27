@@ -22,6 +22,16 @@ pub(crate) fn ownership(file: &Descriptor) -> Result<Statx, i32> {
     )
 }
 
+#[cfg(feature = "network-ipv4")]
+pub(crate) fn log_metadata(file: &Descriptor) -> Result<Statx, i32> {
+    stat(
+        file.raw() as usize,
+        c"",
+        AT_EMPTY_PATH,
+        STATX_TYPE | STATX_MODE | STATX_UID | STATX_NLINK | super::uapi::file::STATX_SIZE,
+    )
+}
+
 pub(crate) fn stat_path(path: &CStr) -> Result<Statx, i32> {
     stat(AT_FDCWD, path, 0, STATX_TYPE | STATX_INO)
 }
@@ -67,7 +77,7 @@ pub(crate) struct Statx {
     pub(crate) mode: u16,
     reserved: u16,
     pub(crate) inode: u64,
-    size: u64,
+    pub(crate) size: u64,
     blocks: u64,
     attributes_mask: u64,
     timestamps: [u64; 8],

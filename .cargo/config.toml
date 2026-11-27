@@ -36,3 +36,42 @@ build-guest-runtime-aarch64 = [
     "-C", "link-arg=-zmax-page-size=65536",
     "-C", "link-arg=-zcommon-page-size=65536",
 ]
+
+# Select the Cargo feature before the separator that passes linker options to rustc.
+build-guest-runtime-x86-64-network-ipv4 = [
+    "rustc",
+    "--package", "lasper-guest-runtime",
+    "--profile", "guest-runtime",
+    "--target", "x86_64-unknown-linux-musl",
+    "--bin", "lasper-guest-runtime",
+    "--features", "runtime-bin,network-ipv4",
+    "--locked",
+    "--",
+    "-C", "link-self-contained=no",
+    "-C", "linker=rust-lld",
+    "-C", "linker-flavor=ld.lld",
+    "-C", "relocation-model=pic",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    "-C", "link-arg=-zmax-page-size=4096",
+    "-C", "link-arg=-zcommon-page-size=4096",
+]
+build-guest-runtime-aarch64-network-ipv4 = [
+    "rustc",
+    "--package", "lasper-guest-runtime",
+    "--profile", "guest-runtime",
+    "--target", "aarch64-unknown-linux-musl",
+    "--bin", "lasper-guest-runtime",
+    "--features", "runtime-bin,network-ipv4",
+    "--locked",
+    "--",
+    "-C", "link-self-contained=no",
+    "-C", "linker=rust-lld",
+    "-C", "linker-flavor=ld.lld",
+    "-C", "relocation-model=pic",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    # RELRO must also cover hosts using 16 or 64 KiB pages.
+    "-C", "link-arg=-zmax-page-size=65536",
+    "-C", "link-arg=-zcommon-page-size=65536",
+]

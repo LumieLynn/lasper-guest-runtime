@@ -1,0 +1,623 @@
+//! The bounded DHCPv4 wire format and lease timers for one Ethernet client.
+
+use core::net::Ipv4Addr;
+
+const BOOTP_BYTES: usize = 236;
+const COOKIE: [u8; 4] = [99, 130, 83, 99];
+pub(super) const MAX_PACKET_BYTES: usize = 2_048;
+const MAX_OPTION_BYTES: usize = MAX_PACKET_BYTES;
+pub(super) const MAX_ROUTES: usize = MAX_PACKET_BYTES / 5;
+pub(super) const MAX_NTP_SERVERS: usize = MAX_PACKET_BYTES / 4;
+
+const MIN_MESSAGE_BYTES: usize = 300;
+pub(super) const MESSAGE_BYTES: usize = 548;
+pub(super) const UNSPECIFIED: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+pub(super) const BROADCAST: Ipv4Addr = Ipv4Addr::BROADCAST;
+const REQUESTED_OPTIONS: &[u8] = &[1, 3, 12, 28, 33, 42, 101, 121];
+const IDENTIFIER_KEY: [u8; 16] = [
+    0x80, 0x11, 0x8c, 0xc2, 0xfe, 0x4a, 0x03, 0xee, 0x3e, 0xd6, 0x0c, 0x6f, 0x36, 0x39, 0x14, 0x09,
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Message {
+    Discover = 1,
+    Offer = 2,
+    Request = 3,
+    Ack = 5,
+    Nak = 6,
+    Release = 7,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ClientId {
+    pub mac: [u8; 6],
+    identifier: [u8; 19],
+    length: usize,
+}
+
+impl ClientId {
+    pub(super) fn new(
+        mac: [u8; 6],
+        persistent_name: Option<&[u8]>,
+        machine_id: Option<[u8; 16]>,
+    ) -> Self {
+        // Match networkd's IAID and DUID-EN on veth. When machine-id is
+        // unavailable, use DUID-LL so the MAC address provides a stable ID.
+        let hash = identifier_hash(persistent_name.unwrap_or(&mac));
+        let iaid = (hash as u32) ^ ((hash >> 32) as u32);
+        let mut identifier = [0; 19];
+        identifier[0] = 255;
+        identifier[1..5].copy_from_slice(&iaid.to_be_bytes());
+        let length = if let Some(machine_id) = machine_id {
+            identifier[5..11].copy_from_slice(&[0, 2, 0, 0, 0xab, 0x11]);
+            identifier[11..].copy_from_slice(&identifier_hash(&machine_id).to_le_bytes());
+            19
+        } else {
+            identifier[5..9].copy_from_slice(&[0, 3, 0, 1]);
+            identifier[9..15].copy_from_slice(&mac);
+            15
+        };
+        Self {
+            mac,
+            identifier,
+            length,
+        }
+    }
+
+    fn identifier(&self) -> &[u8] {
+        &self.identifier[..self.length]
+    }
+}
+
+fn identifier_hash(data: &[u8]) -> u64 {
+    let (k0, k1) = IDENTIFIER_KEY.split_at(8);
+    let k0 = u64::from_le_bytes(k0.try_into().unwrap());
+    let k1 = u64::from_le_bytes(k1.try_into().unwrap());
+    let mut state = [
+        0x736f_6d65_7073_6575 ^ k0,
+        0x646f_7261_6e64_6f6d ^ k1,
+        0x6c79_6765_6e65_7261 ^ k0,
+        0x7465_6462_7974_6573 ^ k1,
+    ];
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        sip_block(&mut state, u64::from_le_bytes(*chunk));
+    }
+    let mut last = [0; 8];
+    last[..remainder.len()].copy_from_slice(remainder);
+    last[7] = data.len() as u8;
+    sip_block(&mut state, u64::from_le_bytes(last));
+    state[2] ^= 0xff;
+    for _ in 0..4 {
+        sip_round(&mut state);
+    }
+    state[0] ^ state[1] ^ state[2] ^ state[3]
+}
+
+fn sip_block(state: &mut [u64; 4], block: u64) {
+    state[3] ^= block;
+    sip_round(state);
+    sip_round(state);
+    state[0] ^= block;
+}
+
+fn sip_round([a, b, c, d]: &mut [u64; 4]) {
+    *a = a.wrapping_add(*b);
+    *b = b.rotate_left(13) ^ *a;
+    *a = a.rotate_left(32);
+    *c = c.wrapping_add(*d);
+    *d = d.rotate_left(16) ^ *c;
+    *a = a.wrapping_add(*d);
+    *d = d.rotate_left(21) ^ *a;
+    *c = c.wrapping_add(*b);
+    *b = b.rotate_left(17) ^ *c;
+    *c = c.rotate_left(32);
+}
+
+pub(super) struct Request {
+    pub message: Message,
+    pub xid: u32,
+    pub secs: u16,
+    pub address: Ipv4Addr,
+    pub requested: Option<Ipv4Addr>,
+    pub server: Option<Ipv4Addr>,
+    pub broadcast: bool,
+}
+
+impl Request {
+    pub(super) fn encode(
+        &self,
+        client: ClientId,
+        hostname: &[u8],
+        output: &mut [u8; MESSAGE_BYTES],
+    ) -> usize {
+        output.fill(0);
+        output[..3].copy_from_slice(&[1, 1, 6]);
+        output[4..8].copy_from_slice(&self.xid.to_be_bytes());
+        output[8..10].copy_from_slice(&self.secs.to_be_bytes());
+        output[10] = if self.broadcast { 0x80 } else { 0 };
+        output[12..16].copy_from_slice(&self.address.octets());
+        output[28..34].copy_from_slice(&client.mac);
+        output[BOOTP_BYTES..BOOTP_BYTES + 4].copy_from_slice(&COOKIE);
+        let mut options = &mut output[BOOTP_BYTES + 4..];
+        put(&mut options, 53, &[self.message as u8]);
+        put(&mut options, 61, client.identifier());
+        if self.message != Message::Release {
+            put(&mut options, 55, REQUESTED_OPTIONS);
+            put(&mut options, 57, &1500u16.to_be_bytes());
+            if !hostname.is_empty() {
+                put(&mut options, 12, hostname);
+            }
+        }
+        if self.message == Message::Discover {
+            put(&mut options, 80, &[]);
+        }
+        if let Some(address) = self.requested {
+            put(&mut options, 50, &address.octets());
+        }
+        if let Some(server) = self.server {
+            put(&mut options, 54, &server.octets());
+        }
+        options[0] = 255;
+        (MESSAGE_BYTES + 1 - options.len()).max(MIN_MESSAGE_BYTES)
+    }
+}
+
+fn put(output: &mut &mut [u8], kind: u8, value: &[u8]) {
+    let (option, rest) = core::mem::take(output).split_at_mut(value.len() + 2);
+    option[0] = kind;
+    option[1] = value.len() as u8;
+    option[2..].copy_from_slice(value);
+    *output = rest;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Route {
+    pub destination: Ipv4Addr,
+    pub prefix: u8,
+    pub gateway: Ipv4Addr,
+}
+
+const EMPTY_ROUTE: Route = Route {
+    destination: UNSPECIFIED,
+    prefix: 0,
+    gateway: UNSPECIFIED,
+};
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Lease {
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    pub broadcast: Ipv4Addr,
+    pub server: Ipv4Addr,
+    pub renew_at: u64,
+    pub rebind_at: u64,
+    pub expires_at: u64,
+    pub hostname: Text<64>,
+    pub timezone: Text<128>,
+    pub ntp: [Ipv4Addr; MAX_NTP_SERVERS],
+    routes: [Route; MAX_ROUTES],
+    route_count: usize,
+}
+
+impl Lease {
+    pub(super) fn routes(&self) -> &[Route] {
+        &self.routes[..self.route_count]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Text<const N: usize> {
+    bytes: [u8; N],
+    length: usize,
+}
+
+impl<const N: usize> Text<N> {
+    pub(super) fn new(bytes: &[u8], valid: impl Fn(u8) -> bool) -> Self {
+        let mut text = Self {
+            bytes: [0; N],
+            length: 0,
+        };
+        if bytes.len() < N && bytes.iter().copied().all(valid) {
+            text.bytes[..bytes.len()].copy_from_slice(bytes);
+            text.length = bytes.len();
+        }
+        text
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Reply {
+    pub message: Message,
+    pub address: Ipv4Addr,
+    pub server: Ipv4Addr,
+    pub rapid_commit: bool,
+    options: Options,
+}
+
+impl Reply {
+    pub(super) fn parse(packet: &[u8], client: ClientId, xid: u32) -> Option<Self> {
+        if packet.get(..3)? != [2, 1, 6]
+            || packet.get(4..8)? != xid.to_be_bytes()
+            || packet.get(28..34)? != client.mac
+            || packet.get(BOOTP_BYTES..BOOTP_BYTES + 4)? != COOKIE
+        {
+            return None;
+        }
+        let options = Options::parse(packet)?;
+        if options
+            .client
+            .as_slice()
+            .is_some_and(|value| value != client.identifier())
+        {
+            return None;
+        }
+        let message = match options.message.u8()? {
+            2 => Message::Offer,
+            5 => Message::Ack,
+            6 => Message::Nak,
+            _ => return None,
+        };
+        let address = ipv4(packet.get(16..20)?)?;
+        let server = options
+            .server
+            .ipv4()
+            .filter(|address| is_unicast(*address))?;
+        if message != Message::Nak && !is_unicast(address) {
+            return None;
+        }
+        Some(Self {
+            message,
+            address,
+            server,
+            rapid_commit: options.rapid_commit,
+            options,
+        })
+    }
+
+    pub(super) fn lease(&self, now: u64) -> Option<Lease> {
+        if self.message != Message::Ack {
+            return None;
+        }
+        let mask = self
+            .options
+            .mask
+            .u32()
+            .or_else(|| default_subnet_mask(self.address))?;
+        let prefix = mask.leading_ones() as u8;
+        if prefix == 0 || mask != u32::MAX << (32 - prefix) {
+            return None;
+        }
+        let lifetime = u64::from(self.options.lifetime.u32()?) * 1_000;
+        if lifetime == 0 {
+            return None;
+        }
+        let mut renew = self
+            .options
+            .renew
+            .u32()
+            .map_or(lifetime / 2, |value| u64::from(value) * 1_000);
+        let mut rebind = self
+            .options
+            .rebind
+            .u32()
+            .map_or(lifetime * 7 / 8, |value| u64::from(value) * 1_000);
+        if rebind == 0 || rebind >= lifetime {
+            rebind = lifetime * 7 / 8;
+        }
+        if renew == 0 || renew >= rebind {
+            renew = lifetime / 2;
+        }
+        if renew >= rebind {
+            rebind = lifetime * 7 / 8;
+        }
+        let infinite = self.options.lifetime.u32() == Some(u32::MAX);
+        let mut ntp = [UNSPECIFIED; MAX_NTP_SERVERS];
+        for (address, bytes) in ntp.iter_mut().zip(
+            self.options
+                .ntp
+                .as_slice()
+                .filter(|bytes| bytes.len().is_multiple_of(4))
+                .unwrap_or_default()
+                .as_chunks::<4>()
+                .0,
+        ) {
+            *address = ipv4(bytes)?;
+        }
+        let mut lease = Lease {
+            address: self.address,
+            prefix,
+            broadcast: self
+                .options
+                .broadcast
+                .ipv4()
+                .unwrap_or_else(|| Ipv4Addr::from_bits(self.address.to_bits() | !mask)),
+            server: self.server,
+            renew_at: if infinite {
+                u64::MAX
+            } else {
+                now.saturating_add(renew)
+            },
+            rebind_at: if infinite {
+                u64::MAX
+            } else {
+                now.saturating_add(rebind)
+            },
+            expires_at: if infinite {
+                u64::MAX
+            } else {
+                now.saturating_add(lifetime)
+            },
+            hostname: Text::new(self.options.hostname.as_slice().unwrap_or_default(), |b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')
+            }),
+            timezone: Text::new(self.options.timezone.as_slice().unwrap_or_default(), |b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+')
+            }),
+            ntp,
+            routes: [EMPTY_ROUTE; MAX_ROUTES],
+            route_count: 0,
+        };
+        if let Some(classless) = self
+            .options
+            .classless
+            .as_slice()
+            .filter(|bytes| classless_routes_valid(bytes))
+            .or_else(|| {
+                self.options
+                    .private_classless
+                    .as_slice()
+                    .filter(|bytes| classless_routes_valid(bytes))
+            })
+        {
+            let mut bytes = classless;
+            while let Some((&prefix, rest)) = bytes.split_first() {
+                if prefix > 32 {
+                    return None;
+                }
+                let length = usize::from(prefix).div_ceil(8);
+                let mut destination = [0; 4];
+                destination[..length].copy_from_slice(rest.get(..length)?);
+                let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+                lease.push_route(Route {
+                    destination: Ipv4Addr::from_bits(u32::from_be_bytes(destination) & mask),
+                    prefix,
+                    gateway: ipv4(rest.get(length..length + 4)?)?,
+                })?;
+                bytes = &rest[length + 4..];
+            }
+        } else {
+            let static_routes = self
+                .options
+                .static_routes
+                .as_slice()
+                .filter(|bytes| bytes.len().is_multiple_of(8))
+                .unwrap_or_default();
+            for route in static_routes.as_chunks::<8>().0 {
+                let destination = ipv4(&route[..4])?;
+                let prefix = match destination.octets()[0] {
+                    1..=126 => 8,
+                    128..=191 => 16,
+                    192..=223 => 24,
+                    _ => continue,
+                };
+                lease.push_route(Route {
+                    destination: Ipv4Addr::from_bits(
+                        destination.to_bits() & (u32::MAX << (32 - prefix)),
+                    ),
+                    prefix,
+                    gateway: ipv4(&route[4..])?,
+                })?;
+            }
+            if let Some(router) = self.options.router_address() {
+                lease.push_route(Route {
+                    gateway: router,
+                    ..EMPTY_ROUTE
+                })?;
+            }
+        }
+        Some(lease)
+    }
+}
+
+impl Lease {
+    fn push_route(&mut self, route: Route) -> Option<()> {
+        if route.gateway != UNSPECIFIED && !is_unicast(route.gateway) {
+            return None;
+        }
+        if !self.routes().contains(&route) {
+            *self.routes.get_mut(self.route_count)? = route;
+            self.route_count += 1;
+        }
+        Some(())
+    }
+}
+
+fn ipv4(bytes: &[u8]) -> Option<Ipv4Addr> {
+    Some(Ipv4Addr::from(<[u8; 4]>::try_from(bytes).ok()?))
+}
+
+fn classless_routes_valid(mut bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    while let Some((&prefix, rest)) = bytes.split_first() {
+        if prefix > 32 {
+            return false;
+        }
+        let length = usize::from(prefix).div_ceil(8);
+        let Some(route_length) = length.checked_add(4) else {
+            return false;
+        };
+        let Some((_, rest)) = rest.split_at_checked(route_length) else {
+            return false;
+        };
+        bytes = rest;
+    }
+    true
+}
+
+fn is_unicast(address: Ipv4Addr) -> bool {
+    matches!(address.octets()[0], 1..=126 | 128..=223)
+}
+
+fn default_subnet_mask(address: Ipv4Addr) -> Option<u32> {
+    let prefix = match address.octets()[0] {
+        0..=127 => 8,
+        128..=191 => 16,
+        192..=223 => 24,
+        _ => return None,
+    };
+    Some(u32::MAX << (32 - prefix))
+}
+
+pub(super) fn elapsed_secs(started: u64, now: u64) -> u16 {
+    (now.saturating_sub(started) / 1_000)
+        .max(1)
+        .min(u64::from(u16::MAX)) as u16
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct OptionData<const N: usize> {
+    bytes: [u8; N],
+    length: usize,
+    present: bool,
+}
+
+impl<const N: usize> Default for OptionData<N> {
+    fn default() -> Self {
+        Self {
+            bytes: [0; N],
+            length: 0,
+            present: false,
+        }
+    }
+}
+
+impl<const N: usize> OptionData<N> {
+    fn append(&mut self, value: &[u8]) -> Option<()> {
+        let end = self.length.checked_add(value.len())?;
+        self.bytes.get_mut(self.length..end)?.copy_from_slice(value);
+        self.length = end;
+        self.present = true;
+        Some(())
+    }
+
+    fn as_slice(&self) -> Option<&[u8]> {
+        self.present.then_some(&self.bytes[..self.length])
+    }
+
+    fn u8(&self) -> Option<u8> {
+        let [value] = self.as_slice()? else {
+            return None;
+        };
+        Some(*value)
+    }
+
+    fn u32(&self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.as_slice()?.try_into().ok()?))
+    }
+
+    fn ipv4(&self) -> Option<Ipv4Addr> {
+        ipv4(self.as_slice()?)
+    }
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Options {
+    message: OptionData<MAX_OPTION_BYTES>,
+    client: OptionData<MAX_OPTION_BYTES>,
+    server: OptionData<MAX_OPTION_BYTES>,
+    mask: OptionData<MAX_OPTION_BYTES>,
+    router: OptionData<MAX_OPTION_BYTES>,
+    broadcast: OptionData<MAX_OPTION_BYTES>,
+    lifetime: OptionData<MAX_OPTION_BYTES>,
+    renew: OptionData<MAX_OPTION_BYTES>,
+    rebind: OptionData<MAX_OPTION_BYTES>,
+    overload: OptionData<MAX_OPTION_BYTES>,
+    rapid_commit: bool,
+    hostname: OptionData<MAX_OPTION_BYTES>,
+    timezone: OptionData<MAX_OPTION_BYTES>,
+    ntp: OptionData<MAX_OPTION_BYTES>,
+    static_routes: OptionData<MAX_OPTION_BYTES>,
+    classless: OptionData<MAX_OPTION_BYTES>,
+    private_classless: OptionData<MAX_OPTION_BYTES>,
+}
+
+impl Options {
+    fn parse(packet: &[u8]) -> Option<Self> {
+        let mut options = Self::default();
+        options.extend(packet.get(BOOTP_BYTES + 4..)?, true)?;
+        let overload = options
+            .overload
+            .u8()
+            .filter(|value| (1..=3).contains(value))
+            .unwrap_or(0);
+        if overload & 1 != 0 {
+            options.extend(&packet[108..236], false)?;
+        }
+        if overload & 2 != 0 {
+            options.extend(&packet[44..108], false)?;
+        }
+        Some(options)
+    }
+
+    fn extend(&mut self, mut data: &[u8], primary: bool) -> Option<()> {
+        while let Some((&kind, rest)) = data.split_first() {
+            match kind {
+                0 => {
+                    data = rest;
+                    continue;
+                }
+                255 => return Some(()),
+                _ => {}
+            }
+            let (&len, rest) = rest.split_first()?;
+            let (value, rest) = rest.split_at_checked(usize::from(len))?;
+            data = rest;
+            match kind {
+                1 => self.mask.append(value)?,
+                3 => self.router.append(value)?,
+                12 => self.hostname.append(value)?,
+                28 => self.broadcast.append(value)?,
+                33 => self.static_routes.append(value)?,
+                42 => self.ntp.append(value)?,
+                51 => self.lifetime.append(value)?,
+                52 if primary => self.overload.append(value)?,
+                53 => self.message.append(value)?,
+                54 => self.server.append(value)?,
+                58 => self.renew.append(value)?,
+                59 => self.rebind.append(value)?,
+                61 => self.client.append(value)?,
+                80 if value.is_empty() => self.rapid_commit = true,
+                101 => self.timezone.append(value)?,
+                121 => self.classless.append(value)?,
+                249 => self.private_classless.append(value)?,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn router_address(&self) -> Option<Ipv4Addr> {
+        let bytes = self
+            .router
+            .as_slice()
+            .filter(|bytes| !bytes.is_empty() && bytes.len().is_multiple_of(4))?;
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(Ipv4Addr::from)
+            .find(|address| is_unicast(*address))
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/network/dhcp.rs"]
+mod tests;

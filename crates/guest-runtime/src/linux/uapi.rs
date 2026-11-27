@@ -13,9 +13,19 @@ pub(crate) mod errno {
     pub(crate) const ENOMEM: i32 = 12;
     pub(crate) const EACCES: i32 = 13;
     pub(crate) const EEXIST: i32 = 17;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const ENODEV: i32 = 19;
     pub(crate) const EINVAL: i32 = 22;
     pub(crate) const EFBIG: i32 = 27;
     pub(crate) const EPIPE: i32 = 32;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const EADDRNOTAVAIL: i32 = 99;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const ENETDOWN: i32 = 100;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const ENETUNREACH: i32 = 101;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const ENOBUFS: i32 = 105;
     pub(crate) const ENAMETOOLONG: i32 = 36;
     pub(crate) const ETIMEDOUT: i32 = 110;
 }
@@ -26,11 +36,17 @@ pub(crate) mod file {
     pub(crate) const AT_SYMLINK_NOFOLLOW: usize = 0x100;
     pub(crate) const AT_EMPTY_PATH: usize = 0x1000;
     pub(crate) const O_CREAT: usize = 0o100;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const O_EXCL: usize = 0o200;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const O_WRONLY: usize = 1;
     #[cfg(target_arch = "x86_64")]
     pub(crate) const O_NOFOLLOW: usize = 0o400000;
     #[cfg(target_arch = "aarch64")]
     pub(crate) const O_NOFOLLOW: usize = 0o100000;
     pub(crate) const O_RDWR: usize = 2;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const O_APPEND: usize = 0o2000;
     pub(crate) const O_NOCTTY: usize = 0o400;
     pub(crate) const O_NONBLOCK: usize = 0o4000;
     #[cfg(target_arch = "x86_64")]
@@ -52,6 +68,8 @@ pub(crate) mod file {
     pub(crate) const STATX_UID: usize = 8;
     pub(crate) const STATX_TYPE: usize = 1;
     pub(crate) const STATX_INO: usize = 0x100;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const STATX_SIZE: usize = 0x200;
     pub(crate) const S_IFMT: u16 = 0o170000;
     pub(crate) const S_IFDIR: u16 = 0o040000;
     pub(crate) const S_IFREG: u16 = 0o100000;
@@ -109,6 +127,8 @@ pub(crate) mod process {
 
 pub(crate) mod time {
     pub(crate) const CLOCK_MONOTONIC: usize = 1;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const CLOCK_BOOTTIME: usize = 7;
 }
 
 pub(crate) mod random {
@@ -143,6 +163,14 @@ pub(crate) mod nr {
     pub(crate) const RT_SIGPROCMASK: usize = 14;
     pub(crate) const IOCTL: usize = 16;
     pub(crate) const GETPID: usize = 39;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const UNAME: usize = 63;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const SETHOSTNAME: usize = 170;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const SYMLINKAT: usize = 266;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const RENAMEAT: usize = 264;
     pub(crate) const SOCKET: usize = 41;
     pub(crate) const BIND: usize = 49;
     pub(crate) const LISTEN: usize = 50;
@@ -152,6 +180,8 @@ pub(crate) mod nr {
     pub(crate) const FCHMODAT: usize = 268;
     pub(crate) const ACCEPT4: usize = 288;
     pub(crate) const SENDTO: usize = 44;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const RECVFROM: usize = 45;
     pub(crate) const SENDMSG: usize = 46;
     pub(crate) const RECVMSG: usize = 47;
     pub(crate) const SHUTDOWN: usize = 48;
@@ -232,9 +262,19 @@ pub(crate) mod nr {
     pub(crate) const SETGROUPS: usize = 159;
     pub(crate) const PRCTL: usize = 167;
     pub(crate) const GETPID: usize = 172;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const UNAME: usize = 160;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const SETHOSTNAME: usize = 161;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const SYMLINKAT: usize = 36;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const RENAMEAT: usize = 38;
     pub(crate) const GETTID: usize = 178;
     pub(crate) const SOCKETPAIR: usize = 199;
     pub(crate) const SENDTO: usize = 206;
+    #[cfg(feature = "network-ipv4")]
+    pub(crate) const RECVFROM: usize = 207;
     pub(crate) const SETSOCKOPT: usize = 208;
     pub(crate) const SHUTDOWN: usize = 210;
     pub(crate) const SENDMSG: usize = 211;

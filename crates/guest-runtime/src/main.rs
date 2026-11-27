@@ -17,8 +17,8 @@ mod uapi;
 use uapi::{errno::EINTR, nr};
 
 use core::arch::{asm, global_asm};
-use core::ffi::CStr;
 use core::panic::PanicInfo;
+use entry_stack::{Invocation, WrapperMode};
 use lasper_guest_runtime::failure::FailureClass;
 use lasper_guest_runtime::paths;
 
@@ -112,7 +112,8 @@ unsafe extern "C" fn runtime_entry(initial_stack: *const usize) -> ! {
         let init = paths::ORIGINAL_INIT.as_ptr();
         // BusyBox chooses its init applet from argv[0].
         unsafe { *argv = init };
-        let invocation = entry_stack::Invocation::Wrapper {
+        let invocation = Invocation::Wrapper {
+            mode: WrapperMode::Init,
             executable: init,
             argv,
             envp,
@@ -120,32 +121,77 @@ unsafe extern "C" fn runtime_entry(initial_stack: *const usize) -> ! {
         unsafe { entry_stack::run(&invocation, page_size) };
     }
     if argc >= 2 && unsafe { c_string_equals((*argv.add(1)).cast(), cli::WRAP_COMMAND) } {
-        if argc == 3 && unsafe { is_help((*argv.add(2)).cast()) } {
-            exit_group(if write_all(1, cli::WRAP_HELP) {
-                0
-            } else {
-                FailureClass::Io.exit_code()
-            });
+        #[cfg(feature = "network-ipv4")]
+        let mut index = 2;
+        #[cfg(not(feature = "network-ipv4"))]
+        let index = 2;
+        #[cfg(feature = "network-ipv4")]
+        let mut mode = WrapperMode::Explicit;
+        #[cfg(not(feature = "network-ipv4"))]
+        let mode = WrapperMode::Explicit;
+        loop {
+            if index >= argc {
+                let _ = write_all(2, cli::WRAP_ERROR);
+                exit_group(FailureClass::Usage.exit_code());
+            }
+            let argument = unsafe { (*argv.add(index)).cast() };
+            if unsafe { c_string_equals(argument, b"--") } {
+                if index + 1 >= argc {
+                    let _ = write_all(2, cli::WRAP_PAYLOAD_ERROR);
+                    exit_group(FailureClass::Usage.exit_code());
+                }
+                let payload = unsafe { argv.add(index + 1) };
+                let invocation = Invocation::Wrapper {
+                    mode,
+                    executable: unsafe { *payload },
+                    argv: payload,
+                    envp,
+                };
+                unsafe { entry_stack::run(&invocation, page_size) };
+            }
+            if unsafe { is_help(argument) } {
+                exit_group(if write_all(1, cli::WRAP_HELP) {
+                    0
+                } else {
+                    FailureClass::Io.exit_code()
+                });
+            }
+            #[cfg(feature = "network-ipv4")]
+            if unsafe { c_string_equals(argument, cli::NETWORK_IPV4_ARGUMENT) } {
+                mode = WrapperMode::WithNetwork;
+                index += 1;
+                continue;
+            }
+            let _ = write_all(2, cli::WRAP_ERROR);
+            exit_group(FailureClass::Usage.exit_code());
         }
-        if argc >= 4 && unsafe { c_string_equals((*argv.add(2)).cast(), b"--") } {
-            let payload = unsafe { argv.add(3) };
-            let invocation = entry_stack::Invocation::Wrapper {
-                executable: unsafe { *payload },
-                argv: payload,
-                envp,
-            };
-            unsafe { entry_stack::run(&invocation, page_size) };
-        }
-        let _ = write_all(2, cli::WRAP_ERROR);
-        exit_group(FailureClass::Usage.exit_code());
     }
     if argc == 3 {
         let argument = unsafe { (*argv.add(1)).cast::<u8>() };
         if unsafe { c_string_equals(argument, cli::BROKER_ARGUMENT) } {
-            let directory = unsafe { CStr::from_ptr(*argv.add(2)) };
+            let directory = unsafe { *argv.add(2) };
+            unsafe { entry_stack::run(&Invocation::Broker(directory), page_size) };
+        }
+    }
+    #[cfg(feature = "network-ipv4")]
+    if argc == 4 {
+        let directory = unsafe {
+            if c_string_equals((*argv.add(1)).cast(), cli::BROKER_ARGUMENT)
+                && c_string_equals((*argv.add(3)).cast(), cli::NETWORK_IPV4_ARGUMENT)
+            {
+                Some(*argv.add(2))
+            } else if c_string_equals((*argv.add(1)).cast(), cli::NETWORK_IPV4_ARGUMENT)
+                && c_string_equals((*argv.add(2)).cast(), cli::BROKER_ARGUMENT)
+            {
+                Some(*argv.add(3))
+            } else {
+                None
+            }
+        };
+        if let Some(directory) = directory {
             unsafe {
                 entry_stack::run(
-                    &entry_stack::Invocation::Broker(directory.as_ptr()),
+                    &Invocation::BrokerWithNetwork { directory, envp },
                     page_size,
                 )
             };

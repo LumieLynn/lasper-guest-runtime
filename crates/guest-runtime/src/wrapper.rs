@@ -37,6 +37,66 @@ pub unsafe fn run(
     argv: *const *const c_char,
     envp: *const *const c_char,
 ) -> Result<core::convert::Infallible, BrokerError> {
+    unsafe {
+        run_inner(
+            directory,
+            executable,
+            argv,
+            envp,
+            #[cfg(feature = "network-ipv4")]
+            crate::network::BootNetwork::default(),
+        )
+    }
+}
+
+/// The automatic PID 1 wrapper entry. The execution arguments belong to init.
+///
+/// # Safety
+///
+/// The caller must satisfy [`run`]'s requirements and enter as guest PID 1.
+pub unsafe fn run_init(
+    directory: &CStr,
+    executable: &CStr,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> Result<core::convert::Infallible, BrokerError> {
+    #[cfg(feature = "network-ipv4")]
+    let config = unsafe { crate::network::BootNetwork::from_envp(envp, false) };
+    unsafe {
+        run_inner(
+            directory,
+            executable,
+            argv,
+            envp,
+            #[cfg(feature = "network-ipv4")]
+            config,
+        )
+    }
+}
+
+/// Starts the wrapper with host0 IPv4 configuration explicitly enabled.
+///
+/// # Safety
+///
+/// The caller must satisfy [`run`]'s requirements.
+#[cfg(feature = "network-ipv4")]
+pub unsafe fn run_with_network(
+    directory: &CStr,
+    executable: &CStr,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> Result<core::convert::Infallible, BrokerError> {
+    let config = unsafe { crate::network::BootNetwork::from_envp(envp, true) };
+    unsafe { run_inner(directory, executable, argv, envp, config) }
+}
+
+unsafe fn run_inner(
+    directory: &CStr,
+    executable: &CStr,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    #[cfg(feature = "network-ipv4")] config: crate::network::BootNetwork,
+) -> Result<core::convert::Infallible, BrokerError> {
     if !executable.to_bytes().starts_with(b"/") {
         return Err(BrokerError {
             class: FailureClass::Usage,
@@ -90,7 +150,14 @@ pub unsafe fn run(
                 // SAFETY: This child has no children of its own and inherits the
                 // caller's stack budget. Unused channel ends have been closed,
                 // and the child exits without resuming the wrapper's callers.
-                unsafe { broker::run_wrapped(directory, startup) }
+                unsafe {
+                    broker::run_wrapped(
+                        directory,
+                        startup,
+                        #[cfg(feature = "network-ipv4")]
+                        config,
+                    )
+                }
             });
         if let Err(error) = result {
             // The parent only sees Ready fail. This diagnostic identifies the

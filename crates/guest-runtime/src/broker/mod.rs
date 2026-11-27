@@ -5,6 +5,8 @@
 //! behind by a failed guardian.
 
 mod listener;
+#[cfg(feature = "network-ipv4")]
+mod network;
 mod registry;
 mod startup;
 
@@ -77,7 +79,29 @@ impl<T> BrokerResult<T> for Result<T, i32> {
 /// not be used or dropped afterwards. The caller must exit when this returns
 /// because signal state and subreaper status are not restored.
 pub unsafe fn run(directory: &CStr) -> Result<(), BrokerError> {
-    unsafe { run_inner(directory, None) }
+    unsafe {
+        run_inner(
+            directory,
+            None,
+            #[cfg(feature = "network-ipv4")]
+            crate::network::BootNetwork::default(),
+        )
+    }
+}
+
+/// Runs the broker with host0 IPv4 configuration explicitly enabled.
+///
+/// # Safety
+///
+/// The caller must satisfy [`run`]'s requirements. `envp` must point to a
+/// readable, null-terminated array of valid C-string pointers.
+#[cfg(feature = "network-ipv4")]
+pub unsafe fn run_with_network(
+    directory: &CStr,
+    envp: *const *const core::ffi::c_char,
+) -> Result<(), BrokerError> {
+    let config = unsafe { crate::network::BootNetwork::from_envp(envp, true) };
+    unsafe { run_inner(directory, None, config) }
 }
 
 /// Runs the broker with the wrapper's startup protocol.
@@ -86,11 +110,26 @@ pub unsafe fn run(directory: &CStr) -> Result<(), BrokerError> {
 ///
 /// The caller must satisfy [`run`]'s requirements and supply the broker-side
 /// endpoints described by [`Startup`].
-pub(crate) unsafe fn run_wrapped(directory: &CStr, startup: Startup) -> Result<(), BrokerError> {
-    unsafe { run_inner(directory, Some(startup)) }
+pub(crate) unsafe fn run_wrapped(
+    directory: &CStr,
+    startup: Startup,
+    #[cfg(feature = "network-ipv4")] config: crate::network::BootNetwork,
+) -> Result<(), BrokerError> {
+    unsafe {
+        run_inner(
+            directory,
+            Some(startup),
+            #[cfg(feature = "network-ipv4")]
+            config,
+        )
+    }
 }
 
-unsafe fn run_inner(directory: &CStr, startup: Option<Startup>) -> Result<(), BrokerError> {
+unsafe fn run_inner(
+    directory: &CStr,
+    startup: Option<Startup>,
+    #[cfg(feature = "network-ipv4")] config: crate::network::BootNetwork,
+) -> Result<(), BrokerError> {
     let blocked = BlockedSignals::block().at("block broker signals")?;
     standard_streams().at("initialize broker standard streams")?;
     let signals = blocked.finish().at("initialize broker signals")?;
@@ -132,6 +171,8 @@ unsafe fn run_inner(directory: &CStr, startup: Option<Startup>) -> Result<(), Br
     let parent = startup
         .map(|startup| startup.handoff(&signals))
         .transpose()?;
+    #[cfg(feature = "network-ipv4")]
+    let network = unsafe { network::Child::start(config, &listener) };
     Broker {
         listener: Some(listener),
         signals,
@@ -141,6 +182,8 @@ unsafe fn run_inner(directory: &CStr, startup: Option<Startup>) -> Result<(), Br
         has_orphans: false,
         signals_usable: true,
         parent,
+        #[cfg(feature = "network-ipv4")]
+        network,
     }
     .drive()
 }
@@ -165,6 +208,8 @@ struct Broker {
     has_orphans: bool,
     signals_usable: bool,
     parent: Option<Descriptor>,
+    #[cfg(feature = "network-ipv4")]
+    network: Option<network::Child>,
 }
 
 impl Broker {
@@ -204,6 +249,12 @@ impl Broker {
             // A guardian can leave adopted children after its SIGCHLD was consumed.
             // Periodic polls keep cleanup moving without waiting for another exit.
             let retry = (self.has_orphans || !self.signals_usable).then_some(50);
+            #[cfg(feature = "network-ipv4")]
+            let retry = if let Some(network) = &self.network {
+                network.shutdown_poll(retry)
+            } else {
+                retry
+            };
             if let Err(errno) = linux::poll(&mut events, retry) {
                 if errno != EINTR {
                     self.failure.get_or_insert(BrokerError {
@@ -247,6 +298,10 @@ impl Broker {
             }
         }
         self.reap()?;
+        #[cfg(feature = "network-ipv4")]
+        if let Some(network) = &mut self.network {
+            network.advance();
+        }
         self.has_orphans = self.clean_orphans()?;
         for _ in 0..8 {
             let Some(listener) = &self.listener else {
@@ -326,6 +381,15 @@ impl Broker {
     }
 
     fn reaped(&mut self, child: linux::ReapedChild) {
+        #[cfg(feature = "network-ipv4")]
+        if self
+            .network
+            .as_ref()
+            .is_some_and(|network| network.pid() == child.pid)
+        {
+            self.network.take().unwrap().reaped(child.exit);
+            return;
+        }
         let guardian = self.registry.reaped(child.pid);
         if guardian && child.exit != ProcessExit::Exited(0) {
             let _ = writeln!(Diagnostic, "lasper guest runtime: guardian {} exited {:?}; adopted descendants will be cleaned", child.pid, child.exit);
@@ -335,6 +399,14 @@ impl Broker {
     fn clean_orphans(&self) -> Result<bool, BrokerError> {
         let mut found = false;
         visit_direct_children(linux::pid(), linux::tid(), |pid| {
+            #[cfg(feature = "network-ipv4")]
+            if self
+                .network
+                .as_ref()
+                .is_some_and(|network| network.pid() == pid)
+            {
+                return Ok(());
+            }
             if self.registry.contains(pid) {
                 return Ok(());
             }
@@ -352,6 +424,10 @@ impl Broker {
 
     fn stop(&mut self) {
         self.listener.take();
+        #[cfg(feature = "network-ipv4")]
+        if let Some(network) = &mut self.network {
+            network.stop();
+        }
         if let Err(errno) = self.registry.stop() {
             self.failure.get_or_insert(BrokerError {
                 class: FailureClass::System,

@@ -21,6 +21,8 @@ pub mod identity;
 mod linux;
 pub use linux::signals::SupervisorSignal;
 mod memory;
+#[cfg(feature = "network-ipv4")]
+mod network;
 pub mod paths;
 pub mod policy;
 pub mod readiness;

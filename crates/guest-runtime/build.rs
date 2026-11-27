@@ -38,6 +38,15 @@ fn main() {
                         .help("Absolute guest program path followed by its arguments"),
                 ),
         );
+    if cfg!(feature = "network-ipv4") {
+        let network = Arg::new("network_ipv4")
+            .long("network-ipv4")
+            .action(ArgAction::SetTrue)
+            .help("Configure IPv4 on host0 in a private nspawn network");
+        command = command
+            .arg(network.clone().requires("broker"))
+            .mut_subcommand("wrap", |wrap| wrap.arg(network));
+    }
     command.build();
 
     // The freestanding entry uses these names without linking a parser or allocator.
@@ -87,4 +96,10 @@ fn main() {
         "expected '--' followed by an absolute guest program and its arguments",
     );
     fs::write(output.join("wrap_error.txt"), error.to_string()).unwrap();
+
+    let error = wrap.error(
+        ErrorKind::MissingRequiredArgument,
+        "expected an absolute guest program after '--'",
+    );
+    fs::write(output.join("wrap_payload_error.txt"), error.to_string()).unwrap();
 }
