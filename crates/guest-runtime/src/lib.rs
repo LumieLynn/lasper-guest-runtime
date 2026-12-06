@@ -38,8 +38,14 @@ const RUNTIME_ARCHITECTURE: Architecture = Architecture::X86_64;
 #[cfg(target_arch = "aarch64")]
 const RUNTIME_ARCHITECTURE: Architecture = Architecture::Aarch64;
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!("the Lasper guest runtime does not support this architecture");
+#[cfg(not(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_endian = "little",
+    target_pointer_width = "64",
+)))]
+compile_error!(
+    "the Lasper guest runtime requires little-endian x86-64 or AArch64 with 64-bit pointers"
+);
 
 pub const RUNTIME_IDENTITY: RuntimeIdentity = RuntimeIdentity::current(RUNTIME_ARCHITECTURE);
 

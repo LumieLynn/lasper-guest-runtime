@@ -9,25 +9,21 @@ use crate::linux::uapi::{
 };
 use crate::syscall::syscall5;
 
-pub(crate) fn stat_fd(file: &Descriptor) -> Result<Statx, i32> {
-    stat(file.raw() as usize, c"", AT_EMPTY_PATH, STATX_TYPE)
+pub(crate) fn stat_fd(file: &Descriptor, mask: usize) -> Result<Statx, i32> {
+    stat(file.raw() as usize, c"", AT_EMPTY_PATH, mask)
 }
 
 pub(crate) fn ownership(file: &Descriptor) -> Result<Statx, i32> {
-    stat(
-        file.raw() as usize,
-        c"",
-        AT_EMPTY_PATH,
+    stat_fd(
+        file,
         STATX_TYPE | STATX_MODE | STATX_UID | STATX_NLINK | STATX_INO,
     )
 }
 
 #[cfg(feature = "network-ipv4")]
 pub(crate) fn log_metadata(file: &Descriptor) -> Result<Statx, i32> {
-    stat(
-        file.raw() as usize,
-        c"",
-        AT_EMPTY_PATH,
+    stat_fd(
+        file,
         STATX_TYPE | STATX_MODE | STATX_UID | STATX_NLINK | super::uapi::file::STATX_SIZE,
     )
 }

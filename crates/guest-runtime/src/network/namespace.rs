@@ -4,6 +4,7 @@ use core::ffi::CStr;
 
 use crate::linux::uapi::{
     errno::{EACCES, EINVAL},
+    file::STATX_INO,
     nr,
 };
 use crate::linux::{self, filesystem, Descriptor};
@@ -20,7 +21,7 @@ impl Namespace {
     pub(super) fn check(host_netns: Option<u64>) -> Result<Self, i32> {
         let user = linux::open(c"/proc/self/ns/user", false)?;
         let net = linux::open(c"/proc/self/ns/net", false)?;
-        let net_inode = filesystem::stat_fd(&net)?.inode;
+        let net_inode = filesystem::stat_fd(&net, STATX_INO)?.inode;
         if host_netns == Some(net_inode) {
             return Err(EACCES);
         }
@@ -45,8 +46,8 @@ fn owns(user: &Descriptor, namespace: &Descriptor) -> Result<bool, i32> {
     let owner = Descriptor::adopt(unsafe {
         syscall3(nr::IOCTL, namespace.raw() as usize, NS_GET_USERNS, 0)
     })?;
-    let owner = filesystem::stat_fd(&owner)?;
-    let user = filesystem::stat_fd(user)?;
+    let owner = filesystem::stat_fd(&owner, STATX_INO)?;
+    let user = filesystem::stat_fd(user, STATX_INO)?;
     Ok(owner.device() == user.device() && owner.inode == user.inode)
 }
 

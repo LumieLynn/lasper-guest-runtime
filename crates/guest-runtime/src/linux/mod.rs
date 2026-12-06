@@ -561,14 +561,13 @@ fn clock_ms(clock: usize) -> Result<u64, i32> {
 }
 
 pub(crate) fn poll(fds: &mut [PollFd], timeout_ms: Option<u64>) -> Result<(), i32> {
-    let timeout = timeout_ms.map(|ms| Timespec {
+    let mut timeout = timeout_ms.map(|ms| Timespec {
         seconds: (ms / 1000).min(i64::MAX as u64) as i64,
         nanoseconds: ((ms % 1000) * 1_000_000) as i64,
     });
-    let pointer = timeout
-        .as_ref()
-        .map_or(0, |value| value as *const _ as usize);
-    // SAFETY: ppoll has exclusive access to the live FD array and borrows timeout.
+    let pointer = timeout.as_mut().map_or(0, |value| value as *mut _ as usize);
+    // SAFETY: The raw ppoll syscall can update both the pollfd array and the
+    // optional timeout. Both remain writable for the duration of the call.
     result_or_errno(unsafe {
         syscall5(
             nr::PPOLL,

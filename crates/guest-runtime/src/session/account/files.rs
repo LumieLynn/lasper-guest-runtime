@@ -2,7 +2,7 @@ use core::ffi::CStr;
 
 use crate::linux::uapi::{
     errno::{EACCES, EFBIG, EINVAL},
-    file::{AT_FDCWD, O_CLOEXEC, O_NOCTTY, O_NONBLOCK, O_PATH, S_IFMT, S_IFREG, X_OK},
+    file::{AT_FDCWD, O_CLOEXEC, O_NOCTTY, O_NONBLOCK, O_PATH, STATX_TYPE, S_IFMT, S_IFREG, X_OK},
     nr,
 };
 use crate::linux::{result_or_errno, Descriptor};
@@ -49,7 +49,7 @@ fn open_regular(path: &CStr, flags: usize) -> Result<Descriptor, i32> {
             0,
         )
     })?;
-    let stat = crate::linux::filesystem::stat_fd(&file)?;
+    let stat = crate::linux::filesystem::stat_fd(&file, STATX_TYPE)?;
     if stat.mode & S_IFMT != S_IFREG {
         return Err(EACCES);
     }

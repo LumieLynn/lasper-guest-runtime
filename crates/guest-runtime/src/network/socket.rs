@@ -78,6 +78,14 @@ struct SourceAddress {
 }
 
 #[repr(C)]
+struct PacketAuxData {
+    header: ControlMessageHeader,
+    status: u32,
+    // recvmsg needs room for the rest of the kernel's tpacket_auxdata.
+    remaining: [u8; 16],
+}
+
+#[repr(C)]
 struct FilterInstruction {
     code: u16,
     yes: u8,
@@ -106,6 +114,8 @@ const _: () = {
     assert!(core::mem::size_of::<LinkAddress>() == 20);
     assert!(core::mem::size_of::<InetAddress>() == 16);
     assert!(core::mem::size_of::<SourceAddress>() == socket::cmsg_space(12));
+    assert!(core::mem::size_of::<PacketAuxData>() == socket::cmsg_space(20));
+    assert!(core::mem::offset_of!(PacketAuxData, status) == socket::cmsg_len(0));
 };
 
 pub(super) struct DhcpSocket {
@@ -169,13 +179,14 @@ impl DhcpSocket {
             base: buffer.as_mut_ptr().cast(),
             length: buffer.len(),
         };
-        let mut control = [0usize; 8];
+        // SAFETY: Zero is valid for every integer in the header and payload.
+        let mut control: PacketAuxData = unsafe { core::mem::zeroed() };
         let mut message = MessageHeader {
             name: core::ptr::null_mut(),
             name_length: 0,
             vectors: &mut vector,
             vector_count: 1,
-            control: control.as_mut_ptr().cast(),
+            control: core::ptr::from_mut(&mut control).cast(),
             control_length: core::mem::size_of_val(&control),
             flags: 0,
         };
@@ -187,11 +198,12 @@ impl DhcpSocket {
             };
         // AF_PACKET can receive a veth datagram before UDP checksum offload.
         // PACKET_AUXDATA identifies these packets so validation can accept them.
-        let checksum_pending = message.control_length >= 20
-            && control[0] >= 20
-            && control[1] as u32 == SOL_PACKET as u32
-            && (control[1] >> 32) as u32 == PACKET_AUXDATA as u32
-            && control[2] as u32 & TP_STATUS_CSUMNOTREADY != 0;
+        let status_length = socket::cmsg_len(core::mem::size_of::<u32>());
+        let checksum_pending = control.header.length >= status_length
+            && control.header.length <= message.control_length
+            && control.header.level == SOL_PACKET as i32
+            && control.header.kind == PACKET_AUXDATA as i32
+            && control.status & TP_STATUS_CSUMNOTREADY != 0;
         Ok(buffer
             .get(..count)
             .and_then(|packet| dhcp_payload(packet, checksum_pending)))
