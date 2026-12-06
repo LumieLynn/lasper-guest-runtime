@@ -152,7 +152,10 @@ jobs:
           cargo test -p lasper-guest-runtime --test broker --features "$RUNTIME_FEATURES" --locked
           -- --ignored --binary "$RUNTIME_BINARY"
       - name: Verify broker as root
-        run: cargo test -p lasper-guest-runtime --test broker --features "$RUNTIME_FEATURES" --locked -- --sudo
+        run: |
+          # The registry stress test holds a pidfd and control socket per guardian.
+          ulimit -n 4096
+          cargo test -p lasper-guest-runtime --test broker --features "$RUNTIME_FEATURES" --locked -- --sudo
       - name: Verify wrapper handoff in a user namespace
         run: >-
           cargo test -p lasper-guest-runtime --test wrapper --features "$RUNTIME_FEATURES" --locked
