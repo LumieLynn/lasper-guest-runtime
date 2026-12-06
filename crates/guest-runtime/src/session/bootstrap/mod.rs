@@ -9,6 +9,7 @@ use lasper_guest_protocol::BrokerId;
 use crate::linux::uapi::errno::{EAGAIN, EINTR};
 use crate::transport::GuestControlStream;
 
+use super::broker_channel::GUARDIAN_START_BYTE;
 use super::error::SystemResultExt;
 use super::GuardianError;
 use crate::linux::signals::{BlockedSignals, Signals};
@@ -18,8 +19,6 @@ use crate::SupervisorSignal;
 pub use context::GuardianContext;
 use supervisor::Supervisor;
 pub use supervisor::SupervisorStatus;
-
-pub const GUARDIAN_START_BYTE: u8 = 1;
 
 /// Initializes a guardian child before any worker is created.
 pub struct GuardianBootstrap {
@@ -42,8 +41,8 @@ impl GuardianBootstrap {
     /// the context is live. Entry and worker callbacks must not unwind, and their
     /// call chain must reserve `WORKER_STACK_BUDGET_BYTES` for worker setup and exec.
     ///
-    /// `control` must be a connected Unix stream. `broker` must be the read end
-    /// of this guardian's broker liveness pipe. They must be distinct FDs >= 3.
+    /// `control` must be a connected Unix stream. `broker` must be the guardian's
+    /// endpoint of a connected Unix seqpacket channel. They must be distinct FDs >= 3.
     /// This call takes exclusive ownership of both. The caller and callbacks
     /// must not use or close them through old raw FDs or owners. Initialization
     /// also closes unrelated inherited FDs, so their owners on the abandoned
@@ -84,7 +83,7 @@ impl GuardianBootstrap {
             return Err(GuardianError::InvalidBootstrapDescriptors);
         }
         linux::validate_descriptor(self.control).context("validate guardian control socket")?;
-        linux::validate_descriptor(self.broker).context("validate guardian broker pipe")?;
+        linux::validate_descriptor(self.broker).context("validate guardian broker channel")?;
         linux::close_unrelated(&[self.control, self.broker])
             .context("close inherited broker FDs")?;
 
@@ -92,14 +91,17 @@ impl GuardianBootstrap {
         // the new guardian might subsequently reuse.
         let control =
             Descriptor::adopt(self.control as isize).context("own guardian control socket")?;
-        let broker = Descriptor::adopt(self.broker as isize).context("own guardian broker pipe")?;
+        let broker =
+            Descriptor::adopt(self.broker as isize).context("own guardian broker channel")?;
         control
             .cloexec()
             .context("configure guardian control socket")?;
-        broker.cloexec().context("configure guardian broker pipe")?;
+        broker
+            .cloexec()
+            .context("configure guardian broker channel")?;
         broker
             .nonblocking()
-            .context("make guardian broker pipe nonblocking")?;
+            .context("make guardian broker channel nonblocking")?;
         let signals = signals.finish().context("initialize guardian signals")?;
         linux::set_subreaper().context("set guardian subreaper")?;
         let hello_deadline_ms = self

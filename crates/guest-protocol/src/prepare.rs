@@ -38,6 +38,7 @@ pub const MAX_PREPARED_LEASE_MS: u32 = crate::BUILD_CAPACITIES.max_prepared_leas
 pub enum ExecutionKind {
     Terminal,
     Piped,
+    Detached,
 }
 
 /// The process to create after the guest account has been resolved.
@@ -46,6 +47,7 @@ pub enum ExecutionKind {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuestProcess<'a> {
+    /// Runs the account's configured shell with login-shell `argv[0]`.
     LoginShell,
     Command(#[serde(borrow)] CommandArgv<'a>),
 }
@@ -138,6 +140,46 @@ impl CommandArgument<'_> {
         }
         Ok(length)
     }
+
+    fn write_prefix(self, output: &mut [u8]) -> Result<(usize, bool), PayloadCodecError> {
+        match self {
+            Self::Plain(value) => Ok(write_utf8_prefix(value, output)),
+            Self::Escaped(value) => {
+                let mut written = 0;
+                for fragment in fragments(value) {
+                    match fragment.map_err(|_| PayloadCodecError::InvalidRequest)? {
+                        EscapedStringFragment::NotEscaped(value) => {
+                            let (length, complete) =
+                                write_utf8_prefix(value, &mut output[written..]);
+                            written += length;
+                            if !complete {
+                                return Ok((written, false));
+                            }
+                        }
+                        EscapedStringFragment::Escaped(character) => {
+                            let mut encoded = [0; 4];
+                            let character = character.encode_utf8(&mut encoded).as_bytes();
+                            if character.len() > output.len() - written {
+                                return Ok((written, false));
+                            }
+                            output[written..written + character.len()].copy_from_slice(character);
+                            written += character.len();
+                        }
+                    }
+                }
+                Ok((written, true))
+            }
+        }
+    }
+}
+
+fn write_utf8_prefix(value: &str, output: &mut [u8]) -> (usize, bool) {
+    let mut length = value.len().min(output.len());
+    while !value.is_char_boundary(length) {
+        length -= 1;
+    }
+    output[..length].copy_from_slice(&value.as_bytes()[..length]);
+    (length, length == value.len())
 }
 
 impl Serialize for CommandArgument<'_> {
@@ -214,6 +256,34 @@ impl<'a> CommandArgv<'a> {
             offset += 1;
         }
         Ok(offset)
+    }
+
+    /// Copies a bounded, NUL-separated argv prefix and reports whether it was truncated.
+    pub fn write_nul_separated_prefix_into(
+        &self,
+        output: &mut [u8],
+    ) -> Result<(usize, bool), PayloadCodecError> {
+        self.validate()?;
+        let mut offset = 0;
+        for (index, value) in self.values.iter().enumerate() {
+            let argument_start = offset;
+            if index != 0 {
+                if offset == output.len() {
+                    return Ok((offset, true));
+                }
+                output[offset] = 0;
+                offset += 1;
+            }
+            let (length, complete) = value.write_prefix(&mut output[offset..])?;
+            if index != 0 && length == 0 && !complete {
+                return Ok((argument_start, true));
+            }
+            offset += length;
+            if !complete {
+                return Ok((offset, true));
+            }
+        }
+        Ok((offset, false))
     }
 
     fn push(&mut self, value: CommandArgument<'a>) -> Result<(), PayloadCodecError> {
@@ -443,7 +513,12 @@ impl<'a> PrepareRequest<'a> {
                     .ok_or(PayloadCodecError::InvalidRequest)?
                     .validate()?;
             }
-            ExecutionKind::Piped => {
+            ExecutionKind::Piped | ExecutionKind::Detached => {
+                if self.execution == ExecutionKind::Detached
+                    && !matches!(self.process, GuestProcess::Command(_))
+                {
+                    return Err(PayloadCodecError::InvalidRequest);
+                }
                 if self.initial_size.is_some() {
                     return Err(PayloadCodecError::InvalidRequest);
                 }
@@ -511,6 +586,7 @@ impl PrepareReady {
         match execution {
             ExecutionKind::Terminal => 3,
             ExecutionKind::Piped => 4,
+            ExecutionKind::Detached => 2,
         }
     }
 
@@ -523,10 +599,10 @@ impl PrepareReady {
     ) -> Option<PrepareReadyDescriptorRole> {
         match (execution, index) {
             (ExecutionKind::Terminal, 0) => Some(PrepareReadyDescriptorRole::PtyMaster),
-            (ExecutionKind::Terminal, 1) | (ExecutionKind::Piped, 0) => {
+            (ExecutionKind::Terminal, 1) | (ExecutionKind::Piped | ExecutionKind::Detached, 0) => {
                 Some(PrepareReadyDescriptorRole::IdentityChannel)
             }
-            (ExecutionKind::Terminal, 2) | (ExecutionKind::Piped, 1) => {
+            (ExecutionKind::Terminal, 2) | (ExecutionKind::Piped | ExecutionKind::Detached, 1) => {
                 Some(PrepareReadyDescriptorRole::WorkerPidfd)
             }
             (ExecutionKind::Piped, 2) => Some(PrepareReadyDescriptorRole::Stdout),

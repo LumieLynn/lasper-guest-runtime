@@ -40,6 +40,7 @@ pub enum RequiredBehavior {
     AcceptedDoesNotConfirmExec,
     EnvironmentV1,
     StatusOnlyExit,
+    /// Attached sessions clean up their process tree when control disconnects.
     CleanupOnDisconnect,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -255,8 +256,12 @@ pub const FEATURE_MANIFEST: &[FeatureDefinition] = &[
         feature: FeatureSet::EXECUTION_TIMEOUT,
         introduced: ProtocolVersion { major: 1, minor: 0 },
     },
+    FeatureDefinition {
+        feature: FeatureSet::MANAGED_EXECUTION,
+        introduced: ProtocolVersion { major: 1, minor: 1 },
+    },
 ];
-static PROFILES: &[ProtocolProfile] = &[ProtocolProfile {
+const PROFILE_1_0: ProtocolProfile = ProtocolProfile {
     version: ProtocolVersion { major: 1, minor: 0 },
     capacities: V1_0_CAPACITIES,
     messages: MESSAGES,
@@ -264,7 +269,15 @@ static PROFILES: &[ProtocolProfile] = &[ProtocolProfile {
     required_features: FeatureSet::WORKER_PIDFD,
     identity_schema: IdentitySchemaId::IdentityV1,
     required_behaviors: BEHAVIORS,
-}];
+};
+static PROFILES: &[ProtocolProfile] = &[
+    PROFILE_1_0,
+    ProtocolProfile {
+        version: ProtocolVersion { major: 1, minor: 1 },
+        features: features_for(ProtocolVersion { major: 1, minor: 1 }),
+        ..PROFILE_1_0
+    },
+];
 
 const fn features_for(version: ProtocolVersion) -> FeatureSet {
     let mut features = FeatureSet::EMPTY;

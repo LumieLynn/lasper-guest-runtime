@@ -24,7 +24,7 @@ fn larger_peer_capacity_is_intersected_before_enforcing_local_storage() {
             HelloResponse::accept(request, guest, BrokerId::new([1; 16])).unwrap();
         assert_eq!(
             selected.profile().version(),
-            ProtocolVersion { major: 1, minor: 0 }
+            ProtocolVersion { major: 1, minor: 1 }
         );
         assert_eq!(selected.limits().get(), local.limits);
         let length = response.encode_payload(&mut bytes).unwrap();
@@ -143,7 +143,7 @@ fn incompatibility_is_decided_by_ranges_not_artifact_identity() {
 fn an_unregistered_highest_common_minor_is_an_invalid_offer() {
     let unsupported = HelloOffer {
         protocols: ProtocolRange {
-            max_minor: 1,
+            max_minor: ProtocolRange::CURRENT.max_minor + 1,
             ..offer().protocols
         },
         ..offer()
@@ -158,7 +158,10 @@ fn an_unregistered_highest_common_minor_is_an_invalid_offer() {
     let selected = negotiate_hello(request, offer()).unwrap();
     assert_eq!(
         selected.profile().version(),
-        ProtocolVersion { major: 1, minor: 0 }
+        ProtocolVersion {
+            major: 1,
+            minor: ProtocolRange::CURRENT.max_minor
+        }
     );
     let request = HelloRequest::from_offer(offer(), FeatureSet::EMPTY).unwrap();
     assert_eq!(negotiate_hello(request, unsupported).unwrap(), selected);

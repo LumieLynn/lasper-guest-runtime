@@ -54,7 +54,7 @@ use worker::TestWorker;
 fn preparation_request(execution: ExecutionKind) -> PrepareRequestFrame<'static> {
     let size = match execution {
         ExecutionKind::Terminal => Some(TerminalSize::new(80, 24).unwrap()),
-        ExecutionKind::Piped => None,
+        ExecutionKind::Piped | ExecutionKind::Detached => None,
     };
     PrepareRequestFrame::new(
         17,

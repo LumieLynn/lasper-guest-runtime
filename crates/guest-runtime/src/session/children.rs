@@ -33,6 +33,12 @@ pub(super) struct Children {
     progress: CleanupProgress,
 }
 
+enum Reap {
+    Empty,
+    Waiting,
+    BudgetExhausted,
+}
+
 enum Termination {
     Grace { until_ms: u64 },
     Force,
@@ -69,12 +75,23 @@ impl Children {
         self.next_poll_ms
     }
 
+    pub(super) fn has_descendants(&self) -> Result<bool, i32> {
+        let mut found = false;
+        visit_direct_children(self.guardian_pid, self.guardian_tid, |pid| {
+            if pid != self.worker_pid {
+                found = true;
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
     pub(super) fn group_established(&mut self) {
         self.group_established = true;
     }
 
     pub(super) fn begin(&mut self, now_ms: u64) {
-        if self.termination.is_none() {
+        if self.termination.is_none() && self.progress != CleanupProgress::Complete {
             self.termination = Some(Termination::Grace {
                 until_ms: now_ms.saturating_add(GRACE_MS),
             });
@@ -89,6 +106,37 @@ impl Children {
             self.next_poll_ms = None;
             self.progress = CleanupProgress::Terminating;
         }
+    }
+
+    pub(super) fn reap_exits(&mut self, now_ms: u64) -> Result<(), i32> {
+        if self.progress != CleanupProgress::NotStarted {
+            return Ok(());
+        }
+        self.next_poll_ms = match self.reap()? {
+            Reap::BudgetExhausted => Some(now_ms),
+            Reap::Waiting | Reap::Empty => None,
+        };
+        Ok(())
+    }
+
+    fn reap(&mut self) -> Result<Reap, i32> {
+        for _ in 0..REAP_BUDGET {
+            match linux::reap_one() {
+                Ok(Some(child)) if child.pid == self.worker_pid => {
+                    self.worker_reaped = true;
+                    self.worker_exit = Some(child.exit);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(Reap::Waiting),
+                Err(ECHILD) => {
+                    self.progress = CleanupProgress::Complete;
+                    self.next_poll_ms = None;
+                    return Ok(Reap::Empty);
+                }
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok(Reap::BudgetExhausted)
     }
 
     pub(super) fn advance(&mut self, now_ms: u64) -> CleanupProgress {
@@ -132,24 +180,11 @@ impl Children {
         }
 
         if force {
-            for _ in 0..REAP_BUDGET {
-                match linux::reap_one() {
-                    Ok(Some(child)) => {
-                        if child.pid == self.worker_pid {
-                            self.worker_reaped = true;
-                            self.worker_exit = Some(child.exit);
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(ECHILD) => {
-                        self.progress = CleanupProgress::Complete;
-                        self.next_poll_ms = None;
-                        return self.progress;
-                    }
-                    Err(errno) => {
-                        error.get_or_insert(errno);
-                        break;
-                    }
+            match self.reap() {
+                Ok(Reap::Empty) => return self.progress,
+                Ok(Reap::Waiting | Reap::BudgetExhausted) => {}
+                Err(errno) => {
+                    error.get_or_insert(errno);
                 }
             }
         }

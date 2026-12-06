@@ -118,7 +118,8 @@ impl StartRequest {
             return Err(SessionPayloadError::InvalidExecutionTimeout);
         }
         match (request.request().execution(), self.terminal_size) {
-            (crate::ExecutionKind::Terminal, _) | (crate::ExecutionKind::Piped, None) => Ok(()),
+            (crate::ExecutionKind::Terminal, _)
+            | (crate::ExecutionKind::Piped | crate::ExecutionKind::Detached, None) => Ok(()),
             _ => Err(SessionPayloadError::InvalidTerminalSize),
         }
     }

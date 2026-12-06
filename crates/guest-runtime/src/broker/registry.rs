@@ -1,64 +1,271 @@
-use crate::linux::uapi::{errno::ESRCH, signal::SIGCONT};
-use crate::linux::{self, Descriptor};
-use crate::session::GUARDIAN_START_BYTE;
+use core::fmt::Write;
+use lasper_guest_protocol::{
+    managed::{CommandPreview, Inspection, Status, Tree},
+    PreparationId,
+};
 
-pub(super) const CAPACITY: usize = 32;
+use crate::diagnostic::Diagnostic;
+use crate::linux::uapi::{
+    errno::{EAGAIN, ESRCH},
+    poll::POLLOUT,
+    signal::SIGCONT,
+    socket::MSG_NOSIGNAL,
+};
+use crate::linux::{self, Descriptor, PollFd};
+use crate::session::broker_channel::{self, ManagedStatus};
 
-// Slots track child ownership and admission capacity. A closed connection does
-// not free a slot until wait confirms that its guardian has exited.
+use super::storage::MappedVec;
+
+const RETAINED: usize = 64;
+
+// Keep child ownership until wait confirms guardian exit. Sorting by PID keeps
+// the orphan scan from walking the entire registry for every direct child.
 pub(super) struct Registry {
-    slots: [Option<Guardian>; CAPACITY],
+    guardians: MappedVec<Guardian>,
+    // Keep previews out of retained status slots. Allocate entries only when a
+    // managed execution reports a command.
+    commands: MappedVec<CommandRecord>,
+    retained: [Option<ManagedStatus>; RETAINED],
+    next_retained: usize,
 }
 
 struct Guardian {
     pid: i32,
     pidfd: Option<Descriptor>,
-    release: Option<Descriptor>,
+    channel: Option<Descriptor>,
+    // Index in the broker's event array, refreshed before each poll.
+    poll_index: Option<usize>,
+    execution: Option<ManagedStatus>,
+    command_received: bool,
+    stop_pending: bool,
+    registration_pending: bool,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum CommandOwner {
+    Guardian(i32),
+    // Retained previews use slot IDs so a reused guardian PID cannot select them.
+    Retained(usize),
+}
+
+#[derive(Clone, Copy)]
+struct CommandRecord {
+    owner: CommandOwner,
+    preview: CommandPreview,
 }
 
 impl Registry {
     pub(super) const fn new() -> Self {
         Self {
-            slots: [const { None }; CAPACITY],
+            guardians: MappedVec::new(),
+            commands: MappedVec::new(),
+            retained: [None; RETAINED],
+            next_retained: 0,
         }
     }
 
-    pub(super) fn reserve(&mut self) -> Option<Reservation<'_>> {
-        self.slots
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .map(|slot| Reservation { slot })
+    pub(super) fn reserve(&mut self) -> Result<Reservation<'_>, i32> {
+        let required = self.guardians.len() + 1;
+        self.guardians.reserve_capacity(required)?;
+        Ok(Reservation {
+            guardians: &mut self.guardians,
+        })
     }
 
     pub(super) fn contains(&self, pid: i32) -> bool {
-        self.slots.iter().flatten().any(|child| child.pid == pid)
+        self.guardians
+            .binary_search_by_key(&pid, |child| child.pid)
+            .is_ok()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.guardians.len()
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
+        self.guardians.is_empty()
     }
 
     pub(super) fn reaped(&mut self, pid: i32) -> bool {
-        let Some(slot) = self
-            .slots
-            .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|child| child.pid == pid))
-        else {
+        let Ok(index) = self.guardians.binary_search_by_key(&pid, |child| child.pid) else {
             return false;
         };
-        slot.take();
+        let mut guardian = self.guardians.remove(index);
+        if let Some(preview) = guardian.advance() {
+            self.remember_command(pid, preview);
+        }
+        if let Some(mut execution) = guardian.execution {
+            if execution.status.tree != Tree::Complete {
+                execution.status.tree = Tree::GuardianLost;
+            }
+            let slot = self.next_retained;
+            self.remove_command(CommandOwner::Retained(slot));
+            self.retain_command(pid, slot);
+            self.retained[slot] = Some(execution);
+            self.next_retained = (slot + 1) % RETAINED;
+        } else {
+            self.remove_command(CommandOwner::Guardian(pid));
+        }
         true
     }
 
+    pub(super) fn reclaim_unused(&mut self, page_size: usize) {
+        self.guardians.reclaim_unused(page_size);
+        self.commands.reclaim_unused(page_size);
+    }
+
+    pub(super) fn advance(&mut self, fds: &[PollFd]) {
+        for index in 0..self.guardians.len() {
+            let ready = self.guardians[index]
+                .poll_index
+                .and_then(|poll_index| fds.get(poll_index))
+                .is_some_and(PollFd::ready);
+            if !ready {
+                continue;
+            }
+            let pid = self.guardians[index].pid;
+            if let Some(preview) = self.guardians[index].advance() {
+                self.remember_command(pid, preview);
+            }
+        }
+    }
+
+    pub(super) fn poll(&mut self, fds: &mut MappedVec<PollFd>) {
+        for child in self.guardians.iter_mut() {
+            child.poll_index = None;
+            if let Some(channel) = &child.channel {
+                let mut fd = PollFd::new(channel.raw());
+                if child.stop_pending || child.registration_pending {
+                    fd.events |= POLLOUT;
+                }
+                child.poll_index = Some(fds.len());
+                fds.push(fd);
+            }
+        }
+    }
+
+    pub(super) fn list(&self) -> impl Iterator<Item = Status> + '_ {
+        self.guardians
+            .iter()
+            .filter_map(|child| child.execution.map(|execution| execution.status))
+            .chain(self.retained().map(|(_, record)| record.status))
+    }
+
+    pub(super) fn inspect(&self, id: PreparationId) -> Option<Inspection> {
+        let active = self.guardians.iter().filter_map(|child| {
+            child
+                .execution
+                .map(|execution| (CommandOwner::Guardian(child.pid), execution))
+        });
+        let retained = self
+            .retained()
+            .map(|(slot, execution)| (CommandOwner::Retained(slot), execution));
+        let (owner, execution) = active
+            .chain(retained)
+            .find(|(_, execution)| execution.status.preparation == id)?;
+        Some(Inspection {
+            status: execution.status,
+            command: self.command(owner),
+            execution_timeout: execution.timeout,
+        })
+    }
+
+    pub(super) fn request_stop(&mut self, id: PreparationId) -> Option<Status> {
+        for guardian in self.guardians.iter_mut() {
+            let Some(execution) = &mut guardian.execution else {
+                continue;
+            };
+            let status = &mut execution.status;
+            if status.preparation != id {
+                continue;
+            }
+            if status.tree == Tree::Active {
+                guardian.stop_pending = guardian.channel.is_some();
+                status.tree = if guardian.stop_pending {
+                    Tree::Stopping
+                } else {
+                    Tree::GuardianLost
+                };
+            }
+            return Some(*status);
+        }
+        self.retained()
+            .map(|(_, execution)| execution.status)
+            .find(|status| status.preparation == id)
+    }
+
+    fn command(&self, owner: CommandOwner) -> Option<CommandPreview> {
+        self.commands
+            .binary_search_by_key(&owner, |record| record.owner)
+            .ok()
+            .map(|index| self.commands[index].preview)
+    }
+
+    fn remember_command(&mut self, pid: i32, preview: CommandPreview) {
+        let owner = CommandOwner::Guardian(pid);
+        let index = match self
+            .commands
+            .binary_search_by_key(&owner, |record| record.owner)
+        {
+            Ok(index) => {
+                self.commands[index].preview = preview;
+                return;
+            }
+            Err(index) => index,
+        };
+        if let Err(errno) = self.commands.reserve_capacity(self.commands.len() + 1) {
+            let _ = writeln!(
+                Diagnostic,
+                "lasper guest runtime: retain execution command preview (errno {errno})"
+            );
+            return;
+        }
+        self.commands
+            .insert(index, CommandRecord { owner, preview });
+    }
+
+    fn retain_command(&mut self, pid: i32, slot: usize) {
+        let owner = CommandOwner::Guardian(pid);
+        let Ok(index) = self
+            .commands
+            .binary_search_by_key(&owner, |record| record.owner)
+        else {
+            return;
+        };
+        let mut command = self.commands.remove(index);
+        command.owner = CommandOwner::Retained(slot);
+        let index = self
+            .commands
+            .partition_point(|record| record.owner < command.owner);
+        // Re-keying an existing record keeps the command table within its
+        // reserved capacity, so completion does not allocate.
+        self.commands.insert(index, command);
+    }
+
+    fn remove_command(&mut self, owner: CommandOwner) {
+        if let Ok(index) = self
+            .commands
+            .binary_search_by_key(&owner, |record| record.owner)
+        {
+            self.commands.remove(index);
+        }
+    }
+
+    fn retained(&self) -> impl Iterator<Item = (usize, ManagedStatus)> + '_ {
+        (0..RETAINED)
+            .map(|offset| (self.next_retained + RETAINED - offset - 1) % RETAINED)
+            .filter_map(|slot| self.retained[slot].map(|execution| (slot, execution)))
+    }
+
     pub(super) fn stop(&mut self) -> Result<(), i32> {
-        for child in self.slots.iter_mut().flatten() {
-            child.release.take();
+        for child in self.guardians.iter_mut() {
+            child.channel.take();
         }
         let mut error = None;
-        for child in self.slots.iter().flatten() {
+        for child in self.guardians.iter() {
             // EOF cannot wake a stopped guardian. Resume it after closing the
-            // pipe so its existing control loop can clean up the worker tree.
-            // Each PID remains ours until wait, including failed assignments.
+            // channel so its control loop can clean up the worker tree.
+            // The broker owns each child PID until wait reaps it, even when assignment fails.
             if let Err(errno) = linux::signal(child.pid, SIGCONT) {
                 if errno != ESRCH {
                     error.get_or_insert(errno);
@@ -69,23 +276,128 @@ impl Registry {
     }
 }
 
-// The mutable borrow excludes another admission until this child is recorded.
-// Dropping an unused reservation leaves its slot free after fork failure.
+// The mutable borrow keeps the reserved space available across fork.
 pub(super) struct Reservation<'a> {
-    slot: &'a mut Option<Guardian>,
+    guardians: &'a mut MappedVec<Guardian>,
 }
 impl Reservation<'_> {
-    pub(super) fn register(self, pid: i32, release: Descriptor) -> Result<(), i32> {
-        let child = self.slot.insert(Guardian {
-            pid,
-            pidfd: None,
-            release: None,
-        });
-        // Record the child before pidfd_open. If assignment fails, pipe EOF
-        // releases the child's startup wait but its slot stays occupied until wait.
+    pub(super) fn register(self, pid: i32, channel: Descriptor) -> Result<(), i32> {
+        // Track the PID before opening its pidfd so failed setup remains registered.
+        // Dropping the channel on failure wakes the guardian's Start read with EOF.
+        let index = self.guardians.partition_point(|child| child.pid < pid);
+        self.guardians.insert(
+            index,
+            Guardian {
+                pid,
+                pidfd: None,
+                channel: None,
+                poll_index: None,
+                execution: None,
+                command_received: false,
+                stop_pending: false,
+                registration_pending: false,
+            },
+        );
+        let child = &mut self.guardians[index];
         child.pidfd = Some(linux::pidfd(pid)?);
-        release.write_all(&[GUARDIAN_START_BYTE])?;
-        child.release = Some(release);
+        linux::result_or_errno(crate::socket::send(
+            channel.raw(),
+            &[broker_channel::GUARDIAN_START_BYTE],
+            MSG_NOSIGNAL,
+        ))?;
+        child.channel = Some(channel);
         Ok(())
     }
 }
+
+impl Guardian {
+    fn advance(&mut self) -> Option<CommandPreview> {
+        let mut preview = None;
+        let mut bytes = [0; broker_channel::COMMAND_PACKET_BYTES];
+        // Drain queued reports before reaping the guardian. Its final status
+        // packet can arrive with the SIGCHLD notification.
+        for _ in 0..32 {
+            match self.channel.as_ref()?.read(&mut bytes) {
+                Err(EAGAIN) => break,
+                Ok(count) => match &bytes[..count] {
+                    [broker_channel::STATUS, payload @ ..]
+                        if count == broker_channel::STATUS_PACKET_BYTES =>
+                    {
+                        let Some(execution) = ManagedStatus::decode(payload) else {
+                            let _ = writeln!(
+                                Diagnostic,
+                                "lasper guest runtime: invalid managed status from guardian {}",
+                                self.pid
+                            );
+                            self.channel.take();
+                            return preview;
+                        };
+                        self.observe(execution);
+                        continue;
+                    }
+                    [broker_channel::COMMAND, payload @ ..]
+                        if !self.command_received && self.execution.is_none() =>
+                    {
+                        if let Some(command) = CommandPreview::decode(payload) {
+                            self.command_received = true;
+                            preview = Some(command);
+                            continue;
+                        }
+                    }
+                    _ => {}
+                },
+                Err(_) => {}
+            }
+            self.channel.take();
+            return preview;
+        }
+        self.send_pending();
+        preview
+    }
+
+    fn send_pending(&mut self) {
+        let Some(channel) = self.channel.as_ref() else {
+            return;
+        };
+        for (pending, message) in [
+            (&mut self.registration_pending, broker_channel::REGISTERED),
+            (&mut self.stop_pending, broker_channel::STOP),
+        ] {
+            if *pending {
+                match linux::result_or_errno(crate::socket::send(
+                    channel.raw(),
+                    &[message],
+                    MSG_NOSIGNAL,
+                )) {
+                    Ok(_) => *pending = false,
+                    Err(EAGAIN) => break,
+                    Err(_) => {
+                        self.channel.take();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn observe(&mut self, mut execution: ManagedStatus) {
+        if let Some(previous) = self.execution {
+            if previous.status.preparation != execution.status.preparation
+                || previous.status.tree == Tree::Complete
+            {
+                return;
+            }
+            // The guardian may have sent an Active report before seeing Stop.
+            if previous.status.tree == Tree::Stopping && execution.status.tree == Tree::Active {
+                execution.status.tree = Tree::Stopping;
+            }
+        } else {
+            self.registration_pending = true;
+        }
+        self.execution = Some(execution);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/broker/registry.rs"]
+mod tests;

@@ -1,11 +1,12 @@
 use core::ptr::NonNull;
 
+use crate::linux::result_or_errno;
 use crate::linux::uapi::{
     errno::{EINVAL, ENOMEM},
-    memory::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE},
+    memory::{MADV_DONTFORK, MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE},
     nr,
 };
-use crate::syscall::{syscall2, syscall6};
+use crate::syscall::{syscall2, syscall3, syscall6};
 
 /// Owns zero-filled anonymous pages. Borrowed storage cannot outlive the mapping.
 pub(crate) struct Mapping {
@@ -43,6 +44,31 @@ impl Mapping {
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
         self.pointer.as_ptr()
+    }
+
+    /// Prevents forked guardians from inheriting broker-only storage.
+    pub(crate) fn dont_fork(&self) -> Result<(), i32> {
+        result_or_errno(unsafe {
+            syscall3(
+                nr::MADVISE,
+                self.pointer.as_ptr() as usize,
+                self.length,
+                MADV_DONTFORK,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Discards anonymous pages starting at a page boundary. The kernel rounds
+    /// the end up to a page boundary and leaves the address range mapped.
+    pub(crate) fn discard_pages(&mut self, start: usize, end: usize) -> Result<(), i32> {
+        assert!(start < end && end <= self.length);
+        // SAFETY: The checked range is within this exclusive anonymous mapping.
+        let address = unsafe { self.pointer.as_ptr().add(start) };
+        result_or_errno(unsafe {
+            syscall3(nr::MADVISE, address as usize, end - start, MADV_DONTNEED)
+        })?;
+        Ok(())
     }
 }
 

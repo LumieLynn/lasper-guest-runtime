@@ -31,11 +31,13 @@ use crate::syscall::{syscall1, syscall3, syscall4, syscall5};
 ///
 /// Call from a single-threaded process with exclusive child creation and reaping.
 /// The child must have `WORKER_STACK_BUDGET_BYTES` plus space for the broker frames.
+/// `page_size` must be the kernel page size.
 pub unsafe fn run(
     directory: &CStr,
     executable: &CStr,
     argv: *const *const c_char,
     envp: *const *const c_char,
+    page_size: usize,
 ) -> Result<core::convert::Infallible, BrokerError> {
     unsafe {
         run_inner(
@@ -43,6 +45,7 @@ pub unsafe fn run(
             executable,
             argv,
             envp,
+            page_size,
             #[cfg(feature = "network-ipv4")]
             crate::network::BootNetwork::default(),
         )
@@ -59,6 +62,7 @@ pub unsafe fn run_init(
     executable: &CStr,
     argv: *const *const c_char,
     envp: *const *const c_char,
+    page_size: usize,
 ) -> Result<core::convert::Infallible, BrokerError> {
     #[cfg(feature = "network-ipv4")]
     let config = unsafe { crate::network::BootNetwork::from_envp(envp, false) };
@@ -68,6 +72,7 @@ pub unsafe fn run_init(
             executable,
             argv,
             envp,
+            page_size,
             #[cfg(feature = "network-ipv4")]
             config,
         )
@@ -85,9 +90,10 @@ pub unsafe fn run_with_network(
     executable: &CStr,
     argv: *const *const c_char,
     envp: *const *const c_char,
+    page_size: usize,
 ) -> Result<core::convert::Infallible, BrokerError> {
     let config = unsafe { crate::network::BootNetwork::from_envp(envp, true) };
-    unsafe { run_inner(directory, executable, argv, envp, config) }
+    unsafe { run_inner(directory, executable, argv, envp, page_size, config) }
 }
 
 unsafe fn run_inner(
@@ -95,6 +101,7 @@ unsafe fn run_inner(
     executable: &CStr,
     argv: *const *const c_char,
     envp: *const *const c_char,
+    page_size: usize,
     #[cfg(feature = "network-ipv4")] config: crate::network::BootNetwork,
 ) -> Result<core::convert::Infallible, BrokerError> {
     if !executable.to_bytes().starts_with(b"/") {
@@ -153,6 +160,7 @@ unsafe fn run_inner(
                 unsafe {
                     broker::run_wrapped(
                         directory,
+                        page_size,
                         startup,
                         #[cfg(feature = "network-ipv4")]
                         config,

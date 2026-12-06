@@ -57,7 +57,7 @@ fn closed_after_observation(context: GuardianContext) -> i32 {
         {
             return Err(GuardianError::InvalidStatus);
         }
-        driver.wait(&guardian, observed_phase, true, now, None)?;
+        driver.wait(&guardian, observed_phase, true, now, None, false)?;
         driver.drive(&mut guardian, linux::monotonic_ms)
     };
     run().map_or(71, |()| 0)

@@ -155,7 +155,10 @@ async fn prepare_capacity_is_checked_after_hello_before_any_prepare_byte() {
             let mut payload = vec![0; header.payload_bytes() as usize];
             stream.read_exact(&mut payload).unwrap();
             let request = HelloRequest::decode_payload(&payload).unwrap();
-            assert_eq!(request.offer(), HelloOffer::local(request.limits()));
+            assert_eq!(
+                request,
+                HelloRequest::new(request.required_features(), request.limits()).unwrap()
+            );
             let (response, _) = HelloResponse::accept(
                 request,
                 HelloOffer::local(ControlLimits::CURRENT),

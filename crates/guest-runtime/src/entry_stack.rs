@@ -21,7 +21,7 @@ unsafe extern "C" {
     /// `top` must be 16-byte aligned and end an exclusively owned, writable stack
     /// with at least `BROKER_STACK_BYTES` usable bytes. `invocation` must point to
     /// a live value, and the caller must satisfy [`run`]'s requirements.
-    fn enter_broker_stack(top: *mut u8, invocation: *const Invocation) -> !;
+    fn enter_broker_stack(top: *mut u8, invocation: *const Invocation, page_size: usize) -> !;
 }
 
 /// Carries borrowed launch arguments across the stack switch.
@@ -68,6 +68,7 @@ global_asm!(
     "enter_broker_stack:",
     "mov rsp, rdi",
     "mov rdi, rsi",
+    "mov rsi, rdx",
     "call {entry}",
     "ud2",
     entry = sym broker_entry,
@@ -79,6 +80,7 @@ global_asm!(
     "enter_broker_stack:",
     "mov sp, x0",
     "mov x0, x1",
+    "mov x1, x2",
     "bl {entry}",
     "brk #0",
     entry = sym broker_entry,
@@ -129,21 +131,26 @@ pub(super) unsafe fn run(invocation: &Invocation, page_size: usize) -> ! {
     }
     // SAFETY: mmap provides a separate stack with the required space and alignment.
     // The invocation and its borrowed storage remain on their original mappings.
-    unsafe { enter_broker_stack((stack + usable) as *mut u8, invocation) }
+    unsafe { enter_broker_stack((stack + usable) as *mut u8, invocation, page_size) }
 }
 
 /// # Safety
 ///
 /// `invocation` must point to the value retained by [`run`]. The caller must have
-/// switched to the stack allocated there and satisfy its process requirements.
-unsafe extern "C" fn broker_entry(invocation: *const Invocation) -> ! {
+/// switched to the stack allocated there and satisfy its process and page-size
+/// requirements.
+unsafe extern "C" fn broker_entry(invocation: *const Invocation, page_size: usize) -> ! {
     let result = match unsafe { &*invocation } {
         Invocation::Broker(directory) => unsafe {
-            lasper_guest_runtime::broker::run(CStr::from_ptr(*directory))
+            lasper_guest_runtime::broker::run(CStr::from_ptr(*directory), page_size)
         },
         #[cfg(feature = "network-ipv4")]
         Invocation::BrokerWithNetwork { directory, envp } => unsafe {
-            lasper_guest_runtime::broker::run_with_network(CStr::from_ptr(*directory), *envp)
+            lasper_guest_runtime::broker::run_with_network(
+                CStr::from_ptr(*directory),
+                page_size,
+                *envp,
+            )
         },
         Invocation::Wrapper {
             mode,
@@ -162,6 +169,7 @@ unsafe extern "C" fn broker_entry(invocation: *const Invocation) -> ! {
                 CStr::from_ptr(*executable),
                 *argv,
                 *envp,
+                page_size,
             )
             .map(|never| match never {})
         },

@@ -2,11 +2,17 @@ use super::{
     client,
     fixture::{self, Broker},
 };
+use lasper_guest_protocol::{
+    endpoint::MANAGEMENT_SOCKET_NAME_STR,
+    managed::{self, ExecutionId, Request, Status, Tree, RESPONSE_HEADER_BYTES, STATUS_BYTES},
+    BrokerId,
+};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
 
 fn concurrent(privileged: bool) {
     let mut broker = Broker::spawn(privileged);
@@ -56,6 +62,113 @@ fn killed_guardian(privileged: bool) {
     drop(third);
     drop(second);
     assert!(broker.stop().success());
+}
+
+fn descriptor_exhaustion_preserves_sessions(privileged: bool) {
+    let mut broker = Broker::with_guest(privileged);
+    let mut session = broker.connect();
+    let id = client::hello_managed(&mut session);
+    let request = client::request_detached(&session, id, &["/bin/sleep", "60"]);
+    let (ready, descriptors) = client::ready(&session, &request);
+    let execution = ExecutionId {
+        broker: id,
+        preparation: ready.response().preparation_id(),
+    };
+    client::start(&session, &request, &ready);
+    drop(session);
+
+    // Lower the broker's soft FD limit to its first free descriptor. Existing FDs
+    // stay open, and new allocations fail with EMFILE only in the broker.
+    let pid = broker.child.id() as libc::pid_t;
+    let mut descriptors_in_use: Vec<libc::rlim_t> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .map(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    descriptors_in_use.sort_unstable();
+    let mut first_free = 0;
+    for fd in descriptors_in_use {
+        if fd != first_free {
+            break;
+        }
+        first_free += 1;
+    }
+    let previous = file_limit(pid, None);
+    file_limit(
+        pid,
+        Some(&libc::rlimit {
+            rlim_cur: first_free,
+            rlim_max: previous.rlim_max,
+        }),
+    );
+
+    let mut rejected = broker.connect();
+    assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
+    let active = manage_one(&broker, id, Request::List);
+    assert_eq!(active.preparation, execution.preparation);
+    assert_eq!(active.tree, Tree::Active);
+    let mut worker = libc::pollfd {
+        fd: descriptors[1].as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut worker, 1, 0) }, 0);
+
+    let stopping = manage_one(&broker, id, Request::Stop(execution));
+    assert_eq!(stopping.preparation, execution.preparation);
+    assert_eq!(stopping.tree, Tree::Stopping);
+    assert_eq!(unsafe { libc::poll(&mut worker, 1, 5000) }, 1);
+    assert_ne!(worker.revents & libc::POLLIN, 0);
+    broker.wait_children(0);
+    assert_eq!(manage_one(&broker, id, Request::List).tree, Tree::Complete);
+
+    file_limit(pid, Some(&previous));
+    let mut recovered = broker.connect();
+    assert_eq!(client::hello(&mut recovered), id);
+    drop(recovered);
+    broker.wait_children(0);
+    assert!(broker.stop().success());
+}
+
+fn file_limit(pid: libc::pid_t, new: Option<&libc::rlimit>) -> libc::rlimit {
+    let mut previous = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: The limit pointer is null or points to a live `rlimit`. `previous`
+    // is writable for the duration of the call.
+    let result = unsafe {
+        libc::prlimit(
+            pid,
+            libc::RLIMIT_NOFILE,
+            new.map_or(std::ptr::null(), std::ptr::from_ref),
+            &mut previous,
+        )
+    };
+    assert_eq!(result, 0, "prlimit: {}", std::io::Error::last_os_error());
+    previous
+}
+
+fn manage_one(broker: &Broker, id: BrokerId, request: Request) -> Status {
+    let mut stream =
+        UnixStream::connect(broker.directory.join(MANAGEMENT_SOCKET_NAME_STR)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    stream.write_all(&request.encode()).unwrap();
+    let mut header = [0; RESPONSE_HEADER_BYTES];
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(managed::decode_response_header(header), Some((id, 1)));
+    let mut status = [0; STATUS_BYTES];
+    stream.read_exact(&mut status).unwrap();
+    Status::decode(status).unwrap()
 }
 
 fn hello_timeout(privileged: bool) {
@@ -302,11 +415,12 @@ fn failed_admission(privileged: bool) {
     }
 }
 
-fn capacity(privileged: bool) {
+fn registry_growth(privileged: bool) {
     let mut broker = Broker::spawn(privileged);
     let mut connections = Vec::new();
     let mut paused = PausedGuardians(Vec::new());
-    for _ in 0..32 {
+    let count = 1024;
+    for _ in 0..count {
         let before = broker.children();
         let mut connection = broker.connect();
         client::hello(&mut connection);
@@ -316,21 +430,41 @@ fn capacity(privileged: bool) {
         paused.0.push(child);
         connections.push(connection);
     }
-    broker.wait_children(32);
-    let mut rejected = broker.connect();
-    assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
-    assert_eq!(broker.children().len(), 32);
-    // Release one occupied slot through actual guardian exit and wait, then
-    // prove a new connection is admitted while the other slots remain owned.
+    broker.wait_children(count);
+    // The oldest guardian still owns its connection after the registry grows.
     let first = paused.0.remove(0);
     assert_eq!(unsafe { libc::kill(first, libc::SIGCONT) }, 0);
     drop(connections.remove(0));
-    broker.wait_children(31);
+    broker.wait_children(count - 1);
     let mut admitted = broker.connect();
-    client::hello(&mut admitted);
+    let id = client::hello(&mut admitted);
+    broker.wait_children(count);
+
+    let pid = broker.child.id() as i32;
+    let children = broker.children();
+    wait_state(pid, "S (sleeping)");
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    wait_state(pid, "T (stopped)");
     drop(admitted);
-    drop(paused);
     drop(connections);
+    drop(paused);
+    // Queue the whole batch while the broker cannot read SIGCHLD.
+    for child in children {
+        wait_state(child, "Z (zombie)");
+    }
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    broker.wait_children(0);
+
+    // Reuse the same broker after it has returned the batch's unused pages.
+    let mut connections = Vec::new();
+    for _ in 0..96 {
+        let mut connection = broker.connect();
+        assert_eq!(client::hello(&mut connection), id);
+        connections.push(connection);
+    }
+    broker.wait_children(connections.len());
+    drop(connections);
+    broker.wait_children(0);
     assert!(broker.stop().success());
 }
 
@@ -355,13 +489,8 @@ fn stop_paused_guardian(privileged: bool) {
     broker.wait_children(1);
     let guardian = broker.children()[0];
     assert_eq!(unsafe { libc::kill(guardian, libc::SIGSTOP) }, 0);
-    fixture::wait_until(|| {
-        fs::read_to_string(format!("/proc/{guardian}/status"))
-            .unwrap()
-            .lines()
-            .any(|line| line.starts_with("State:") && line.contains("T (stopped)"))
-    });
-    // No fixture SIGCONT: broker shutdown must wake its own stopped guardian.
+    wait_state(guardian, "T (stopped)");
+    // Leave the guardian stopped so broker shutdown must wake it for cleanup.
     assert!(broker.stop().success());
     let mut event = libc::pollfd {
         fd: descriptors[1].as_raw_fd(),
@@ -373,6 +502,16 @@ fn stop_paused_guardian(privileged: bool) {
         1,
         "assigned worker survived the stopped guardian's shutdown"
     );
+}
+
+fn wait_state(pid: i32, state: &str) {
+    let path = format!("/proc/{pid}/status");
+    fixture::wait_until(|| {
+        fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("State:") && line.contains(state))
+    });
 }
 
 fn stop_workers(privileged: bool) {
@@ -521,8 +660,8 @@ pub const SCENARIOS: &[super::Scenario] = &[
         stop_paused_guardian,
     ),
     (
-        "guardian capacity is released only after child reaping",
-        capacity,
+        "guardian registry grows and reaps children across the old limit",
+        registry_growth,
     ),
     (
         "broker stop waits for both active worker trees",
@@ -551,6 +690,10 @@ pub const SCENARIOS: &[super::Scenario] = &[
     (
         "killing one guardian preserves another session",
         killed_guardian,
+    ),
+    (
+        "descriptor exhaustion preserves sessions and management",
+        descriptor_exhaustion_preserves_sessions,
     ),
     (
         "partial Hello expires without blocking new admissions",

@@ -1,14 +1,16 @@
 //! Accepts connections and supervises one guardian child per connection.
 //!
 //! Guardians own the session protocol and their worker trees. The broker keeps
-//! admission slots until wait reports guardian exit, and reaps descendants left
+//! their records until wait reports guardian exit, and reaps descendants left
 //! behind by a failed guardian.
 
 mod listener;
+mod management;
 #[cfg(feature = "network-ipv4")]
 mod network;
 mod registry;
 mod startup;
+mod storage;
 
 pub(crate) use startup::{Startup, STARTUP_TIMEOUT_MS};
 
@@ -21,18 +23,24 @@ use lasper_guest_protocol::BrokerId;
 use crate::linux::children::visit_direct_children;
 use crate::linux::signals::{BlockedSignals, Signals};
 use crate::linux::uapi::{
-    errno::{EAGAIN, ECHILD, EINTR, EIO, ESRCH},
+    errno::{EAGAIN, ECHILD, EINTR, EIO, EMFILE, ENFILE, ESRCH},
     nr,
     random::GRND_NONBLOCK,
     signal::SIGKILL,
 };
-use crate::linux::{self, Descriptor, Pipe, PollFd, ProcessExit};
+use crate::linux::{self, Descriptor, PollFd, ProcessExit};
 use crate::readiness::GuestWorkerReadiness;
 use crate::session::{GuardianBootstrap, GuardianContext};
 use crate::syscall::syscall3;
 use crate::SupervisorSignal;
-use listener::Listener;
+use listener::{Accepted, Listener};
 use registry::Registry;
+use storage::MappedVec;
+
+// Signal FD, optional payload, execution listener and management descriptors.
+const BASE_POLL_FDS: usize = 3 + management::POLL_FDS;
+const EXECUTION_ACCEPTS_PER_TURN: usize = 8;
+const ACCEPT_RETRY_MS: u64 = 250;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BrokerError {
@@ -73,15 +81,17 @@ impl<T> BrokerResult<T> for Result<T, i32> {
 ///
 /// Call from a single-threaded process with no children and exclusive child
 /// creation and reaping. Reserve `WORKER_STACK_BUDGET_BYTES` for worker setup in
-/// addition to the live broker and guardian frames.
+/// addition to the live broker and guardian frames. `page_size` must be the
+/// kernel page size.
 ///
 /// Initialization closes inherited FDs. Their owners on the caller's stack must
 /// not be used or dropped afterwards. The caller must exit when this returns
 /// because signal state and subreaper status are not restored.
-pub unsafe fn run(directory: &CStr) -> Result<(), BrokerError> {
+pub unsafe fn run(directory: &CStr, page_size: usize) -> Result<(), BrokerError> {
     unsafe {
         run_inner(
             directory,
+            page_size,
             None,
             #[cfg(feature = "network-ipv4")]
             crate::network::BootNetwork::default(),
@@ -98,10 +108,11 @@ pub unsafe fn run(directory: &CStr) -> Result<(), BrokerError> {
 #[cfg(feature = "network-ipv4")]
 pub unsafe fn run_with_network(
     directory: &CStr,
+    page_size: usize,
     envp: *const *const core::ffi::c_char,
 ) -> Result<(), BrokerError> {
     let config = unsafe { crate::network::BootNetwork::from_envp(envp, true) };
-    unsafe { run_inner(directory, None, config) }
+    unsafe { run_inner(directory, page_size, None, config) }
 }
 
 /// Runs the broker with the wrapper's startup protocol.
@@ -112,12 +123,14 @@ pub unsafe fn run_with_network(
 /// endpoints described by [`Startup`].
 pub(crate) unsafe fn run_wrapped(
     directory: &CStr,
+    page_size: usize,
     startup: Startup,
     #[cfg(feature = "network-ipv4")] config: crate::network::BootNetwork,
 ) -> Result<(), BrokerError> {
     unsafe {
         run_inner(
             directory,
+            page_size,
             Some(startup),
             #[cfg(feature = "network-ipv4")]
             config,
@@ -127,6 +140,7 @@ pub(crate) unsafe fn run_wrapped(
 
 unsafe fn run_inner(
     directory: &CStr,
+    page_size: usize,
     startup: Option<Startup>,
     #[cfg(feature = "network-ipv4")] config: crate::network::BootNetwork,
 ) -> Result<(), BrokerError> {
@@ -156,11 +170,13 @@ unsafe fn run_inner(
     })?;
     let id = broker_id().at("generate broker ID")?;
     let listener = Listener::bind(directory).at("create broker listener")?;
-    let [socket, directory, lock] = listener.descriptors();
+    let [socket, directory, management, management_directory, lock] = listener.descriptors();
     let [ready, exec_status, parent] = startup.as_ref().map_or([-1; 3], Startup::descriptors);
     let keep = [
         socket,
         directory,
+        management,
+        management_directory,
         lock,
         signals.raw(),
         ready,
@@ -168,6 +184,11 @@ unsafe fn run_inner(
         parent,
     ];
     linux::close_unrelated(&keep).at("close inherited broker descriptors")?;
+    let accept_reserve = linux::null_device().at("reserve broker accept descriptor")?;
+    let mut events = MappedVec::new();
+    events
+        .reserve_capacity(BASE_POLL_FDS)
+        .at("allocate broker poll storage")?;
     let parent = startup
         .map(|startup| startup.handoff(&signals))
         .transpose()?;
@@ -177,9 +198,14 @@ unsafe fn run_inner(
         listener: Some(listener),
         signals,
         registry: Registry::new(),
+        management: management::Management::new(),
+        accept_reserve: Some(accept_reserve),
+        accept_retry_at_ms: None,
+        events,
+        page_size,
         id,
         failure: None,
-        has_orphans: false,
+        orphan_scan_pending: false,
         signals_usable: true,
         parent,
         #[cfg(feature = "network-ipv4")]
@@ -203,9 +229,14 @@ struct Broker {
     listener: Option<Listener>,
     signals: Signals,
     registry: Registry,
+    management: management::Management,
+    accept_reserve: Option<Descriptor>,
+    accept_retry_at_ms: Option<u64>,
+    events: MappedVec<PollFd>,
+    page_size: usize,
     id: BrokerId,
     failure: Option<BrokerError>,
-    has_orphans: bool,
+    orphan_scan_pending: bool,
     signals_usable: bool,
     parent: Option<Descriptor>,
     #[cfg(feature = "network-ipv4")]
@@ -215,9 +246,13 @@ struct Broker {
 impl Broker {
     fn drive(mut self) -> Result<(), BrokerError> {
         loop {
-            if let Err(error) = self.advance() {
-                self.failure.get_or_insert(error);
-                self.stop();
+            match self.advance() {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    self.failure.get_or_insert(error);
+                    self.stop();
+                }
             }
             if self.listener.is_none() && self.registry.is_empty() {
                 match linux::reap_one() {
@@ -236,26 +271,49 @@ impl Broker {
                     }
                 }
             }
-            let mut events = [PollFd::new(-1), PollFd::new(-1), PollFd::new(-1)];
+            let previous_event_count = self.events.len();
+            self.events.clear();
             if self.signals_usable {
-                events[0] = PollFd::new(self.signals.raw());
-            }
-            if let Some(listener) = &self.listener {
-                events[1] = PollFd::new(listener.raw());
+                self.events.push(PollFd::new(self.signals.raw()));
             }
             if let Some(parent) = &self.parent {
-                events[2] = PollFd::new(parent.raw());
+                self.events.push(PollFd::new(parent.raw()));
             }
+            self.registry.poll(&mut self.events);
+            // Pause listener polling during the retry delay. Accepted management
+            // requests remain in the poll set and can still complete.
+            let accepting = self
+                .listener
+                .as_ref()
+                .filter(|_| self.accept_retry_at_ms.is_none());
+            if let Some(listener) = accepting {
+                self.events.push(PollFd::new(listener.execution.raw()));
+            }
+            let management_deadline = self.management.poll(
+                accepting.map(|listener| &listener.management),
+                &mut self.events,
+            );
+            if self.events.len() < previous_event_count {
+                self.events.reclaim_unused(self.page_size);
+            }
+            let socket_deadline = self
+                .accept_retry_at_ms
+                .into_iter()
+                .chain(management_deadline)
+                .min();
+            let socket_retry = socket_deadline
+                .map(|deadline| deadline.saturating_sub(linux::monotonic_ms().unwrap_or(deadline)));
             // A guardian can leave adopted children after its SIGCHLD was consumed.
             // Periodic polls keep cleanup moving without waiting for another exit.
-            let retry = (self.has_orphans || !self.signals_usable).then_some(50);
+            let retry = (self.orphan_scan_pending || !self.signals_usable).then_some(50);
             #[cfg(feature = "network-ipv4")]
             let retry = if let Some(network) = &self.network {
                 network.shutdown_poll(retry)
             } else {
                 retry
             };
-            if let Err(errno) = linux::poll(&mut events, retry) {
+            let retry = retry.into_iter().chain(socket_retry).min();
+            if let Err(errno) = linux::poll(&mut self.events, retry) {
                 if errno != EINTR {
                     self.failure.get_or_insert(BrokerError {
                         class: FailureClass::System,
@@ -268,7 +326,7 @@ impl Broker {
         }
     }
 
-    fn advance(&mut self) -> Result<(), BrokerError> {
+    fn advance(&mut self) -> Result<bool, BrokerError> {
         if let Some(parent) = &self.parent {
             let mut events = [PollFd::new(parent.raw())];
             linux::poll(&mut events, Some(0)).at("check payload lifetime")?;
@@ -297,43 +355,121 @@ impl Broker {
                 }
             }
         }
-        self.reap()?;
+        self.registry.advance(&self.events);
+        let guardian_count = self.registry.len();
+        let reap_again = self.reap()?;
+        let reaped_guardians = self.registry.len() < guardian_count;
+        if self.listener.is_some() {
+            self.advance_connections()?;
+        }
+        if reaped_guardians {
+            self.registry.reclaim_unused(self.page_size);
+        }
         #[cfg(feature = "network-ipv4")]
         if let Some(network) = &mut self.network {
             network.advance();
         }
-        self.has_orphans = self.clean_orphans()?;
-        for _ in 0..8 {
+        if self.orphan_scan_pending {
+            match self.clean_orphans() {
+                Ok(found) => self.orphan_scan_pending = found,
+                // Keep the cleanup scheduled if procfs enumeration needs to
+                // wait for a descriptor to become available.
+                Err(error) if matches!(error.errno, EMFILE | ENFILE) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(reap_again)
+    }
+
+    fn advance_connections(&mut self) -> Result<(), BrokerError> {
+        let now = linux::monotonic_ms().at("read broker connection clock")?;
+        self.management.advance(now, self.id, &mut self.registry);
+        if self
+            .accept_retry_at_ms
+            .is_some_and(|deadline| now < deadline)
+        {
+            return Ok(());
+        }
+        if let Err(error) = self.accept_connections(now) {
+            if !matches!(error.errno, EMFILE | ENFILE) {
+                return Err(error);
+            }
+            self.defer_accepts(now, error.operation, error.errno);
+        }
+        Ok(())
+    }
+
+    fn defer_accepts(&mut self, now: u64, operation: &str, errno: i32) {
+        let next = now.saturating_add(ACCEPT_RETRY_MS);
+        if self.accept_retry_at_ms.replace(next).is_none() {
+            let _ = writeln!(
+                Diagnostic,
+                "lasper guest runtime: defer broker accepts after {operation} (errno {errno})"
+            );
+        }
+    }
+
+    fn accept_connections(&mut self, now: u64) -> Result<(), BrokerError> {
+        let Some(listener) = &self.listener else {
+            return Ok(());
+        };
+        if self.accept_reserve.is_none() {
+            self.accept_reserve = Some(linux::null_device().at("restore broker accept reserve")?);
+        }
+        // Management goes first so a queued stop can use the spare descriptor
+        // even while the execution listener has a backlog.
+        let reserve_errno = self
+            .management
+            .accept(&listener.management, now, &mut self.accept_reserve)
+            .at_class(FailureClass::Io, "accept management connection")?;
+        if let Some(errno) = reserve_errno {
+            self.defer_accepts(now, "accept management connection", errno);
+            return Ok(());
+        }
+        for _ in 0..EXECUTION_ACCEPTS_PER_TURN {
             let Some(listener) = &self.listener else {
                 break;
             };
-            let control = match listener.accept() {
-                Ok(control) => control,
+            let control = match listener
+                .execution
+                .accept_with_reserve(&mut self.accept_reserve)
+            {
+                Ok(Accepted::Socket(control)) => control,
                 Err(EAGAIN) => break,
+                // Admission cannot proceed at the descriptor limit. Drop the
+                // reserve-accepted socket so the client sees the failure.
+                Ok(Accepted::WithReserve { socket, errno }) => {
+                    drop(socket);
+                    self.defer_accepts(now, "accept broker connection", errno);
+                    return Ok(());
+                }
                 Err(errno) => {
-                    return Err(BrokerError {
-                        class: FailureClass::Io,
-                        operation: "accept broker connection",
-                        errno,
-                    })
+                    return Err(errno).at_class(FailureClass::Io, "accept broker connection");
                 }
             };
             let accepted_at = linux::monotonic_ms().at("read connection acceptance clock")?;
-            let Some(slot) = self.registry.reserve() else {
-                let _ = writeln!(
-                    Diagnostic,
-                    "lasper guest runtime: broker guardian capacity exhausted"
-                );
-                continue;
-            };
-            if let Err(error) = Self::spawn(self.id, slot, control, accepted_at) {
+            if let Err(error) = self.admit(control, accepted_at) {
+                if matches!(error.errno, EMFILE | ENFILE) {
+                    return Err(error);
+                }
                 let _ = writeln!(
                     Diagnostic,
                     "lasper guest runtime: guardian admission failed: {error:?}"
                 );
             }
         }
+        self.accept_retry_at_ms = None;
         Ok(())
+    }
+
+    fn admit(&mut self, control: Descriptor, accepted_at: u64) -> Result<(), BrokerError> {
+        // Reserve poll and registry storage before fork so every child can be
+        // recorded. Allocation failure leaves existing guardians supervised.
+        self.events
+            .reserve_capacity(BASE_POLL_FDS + self.registry.len() + 1)
+            .at("grow broker poll storage")?;
+        let slot = self.registry.reserve().at("grow guardian registry")?;
+        Self::spawn(self.id, slot, control, accepted_at)
     }
 
     fn spawn(
@@ -342,7 +478,8 @@ impl Broker {
         control: Descriptor,
         accepted_at: u64,
     ) -> Result<(), BrokerError> {
-        let pipe = Pipe::new().at("create guardian liveness pipe")?;
+        let (broker, guardian) = linux::seqpacket_pair().at("create guardian channel")?;
+        broker.nonblocking().at("configure guardian channel")?;
         // SAFETY: run requires a single-threaded, exclusive child owner. The
         // child immediately enters the non-returning FD-pruning bootstrap.
         let pid = unsafe { linux::fork() }.at("fork guardian")?;
@@ -350,7 +487,7 @@ impl Broker {
             unsafe {
                 GuardianBootstrap::run(
                     control.raw(),
-                    pipe.reader.raw(),
+                    guardian.raw(),
                     id,
                     accepted_at,
                     session_entry,
@@ -358,29 +495,33 @@ impl Broker {
             }
         }
         drop(control);
-        drop(pipe.reader);
-        slot.register(pid, pipe.writer)
+        drop(guardian);
+        slot.register(pid, broker)
             .at("register and release guardian")
     }
 
-    fn reap(&mut self) -> Result<(), BrokerError> {
+    fn reap(&mut self) -> Result<bool, BrokerError> {
         for _ in 0..256 {
             match linux::reap_one() {
                 Ok(Some(child)) => self.reaped(child),
-                Ok(None) | Err(ECHILD) => break,
+                Ok(None) | Err(ECHILD) => return Ok(false),
                 Err(errno) => {
                     return Err(BrokerError {
                         class: FailureClass::System,
                         operation: "reap broker child",
                         errno,
-                    })
+                    });
                 }
             }
         }
-        Ok(())
+        // One SIGCHLD can cover more exits than this batch. Run another turn
+        // before polling so the remaining children need no new notification.
+        Ok(true)
     }
 
     fn reaped(&mut self, child: linux::ReapedChild) {
+        // As a subreaper, the broker can adopt descendants when a child exits.
+        self.orphan_scan_pending = true;
         #[cfg(feature = "network-ipv4")]
         if self
             .network
@@ -392,7 +533,11 @@ impl Broker {
         }
         let guardian = self.registry.reaped(child.pid);
         if guardian && child.exit != ProcessExit::Exited(0) {
-            let _ = writeln!(Diagnostic, "lasper guest runtime: guardian {} exited {:?}; adopted descendants will be cleaned", child.pid, child.exit);
+            let _ = writeln!(
+                Diagnostic,
+                "lasper guest runtime: guardian {} exited {:?}; adopted descendants will be cleaned",
+                child.pid, child.exit
+            );
         }
     }
 
@@ -424,6 +569,9 @@ impl Broker {
 
     fn stop(&mut self) {
         self.listener.take();
+        self.management = management::Management::new();
+        self.accept_reserve.take();
+        self.accept_retry_at_ms = None;
         #[cfg(feature = "network-ipv4")]
         if let Some(network) = &mut self.network {
             network.stop();

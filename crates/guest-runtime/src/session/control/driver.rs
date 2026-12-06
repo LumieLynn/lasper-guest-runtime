@@ -1,6 +1,7 @@
 use core::task::Poll;
+use lasper_guest_protocol::managed::CommandPreview;
 use lasper_guest_protocol::{
-    ErrorFrame, ExitFrame, ExitReport, GuestErrorCode, GuestOperation, PreparationId,
+    ErrorFrame, ExitFrame, ExitReport, GuestErrorCode, GuestOperation, GuestProcess, PreparationId,
     PrepareRequestFrame, CONTROL_FRAME_HEADER_BYTES,
 };
 
@@ -20,8 +21,7 @@ use super::input::{Input, InputProgress};
 use crate::linux::{self, PollFd};
 
 const MAX_EXIT_PAYLOAD_BYTES: usize = 4096;
-// A queued reply must finish before the cleanup report. Each pass can send at
-// most these two frames; a blocked socket ends the attempt rather than waiting.
+// Allow enough nonblocking turns for a maximum-size reply and exit report.
 const CLOCK_FAILURE_FLUSH_TURNS: usize =
     2 * (MAX_EXIT_PAYLOAD_BYTES + CONTROL_FRAME_HEADER_BYTES).div_ceil(IO_BYTES_PER_TURN);
 
@@ -67,11 +67,22 @@ impl ControlLoop<'_, '_> {
         mut clock: impl FnMut() -> Result<u64, i32>,
     ) -> Result<(), GuardianError> {
         let mut last_now = self.context.hello_completed_at_ms();
+        let mut managed = if guardian.detached() {
+            let command = match self.request.request().process() {
+                GuestProcess::Command(argv) => Some(
+                    CommandPreview::from_argv(argv).map_err(|_| GuardianError::InvalidStatus)?,
+                ),
+                GuestProcess::LoginShell => None,
+            };
+            Some(super::managed::Managed::new(command))
+        } else {
+            None
+        };
         loop {
             let now = match clock().context("read guardian session clock") {
                 Ok(now) => now,
                 Err(error) => {
-                    return self.finish_without_clock(guardian, last_now, error);
+                    return self.finish_without_clock(guardian, last_now, error, managed.as_mut());
                 }
             };
             last_now = now;
@@ -95,8 +106,35 @@ impl ControlLoop<'_, '_> {
             {
                 self.fail(guardian, now, GuardianError::ControlExpired);
             }
+            let mut report_pending = false;
+            let mut waiting_for_registration = false;
+            if let Some(managed) = &mut managed {
+                let registered = self.context.registered();
+                // The host must be able to inspect the execution as soon as it
+                // receives PrepareReady and learns the ID.
+                waiting_for_registration =
+                    !registered && observation.phase == SessionPhase::Prepared;
+                if supervisor_alive || registered {
+                    match managed.publish(
+                        self.context,
+                        self.preparation,
+                        observation,
+                        guardian.execution_timeout(),
+                    ) {
+                        Ok(published) => report_pending = !published,
+                        Err(error) if supervisor_alive => {
+                            guardian.fail(now, CleanupReason::BrokerExited);
+                            self.fail(guardian, now, error);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
             let mut budget = IoBudget::new();
-            if self.context.connection().can_continue() {
+            if !waiting_for_registration
+                && !report_pending
+                && self.context.connection().can_continue()
+            {
                 match self.advance(guardian, observation, now, &mut budget) {
                     Ok(true) => return self.result(),
                     Ok(false) => {}
@@ -104,6 +142,7 @@ impl ControlLoop<'_, '_> {
                 }
             }
             if guardian.phase() == SessionPhase::Closed
+                && !report_pending
                 && (!self.context.connection().can_continue()
                     || (self.prepare_rejected && !guardian.has_reply()))
             {
@@ -113,9 +152,18 @@ impl ControlLoop<'_, '_> {
                 .into_iter()
                 .flatten()
                 .min();
-            if let Err(error) =
-                self.wait(guardian, observation.phase, supervisor_alive, now, deadline)
-            {
+            let broker_writable = report_pending
+                && managed
+                    .as_ref()
+                    .is_some_and(|managed| managed.can_publish(self.context));
+            if let Err(error) = self.wait(
+                guardian,
+                observation.phase,
+                supervisor_alive,
+                now,
+                deadline,
+                broker_writable,
+            ) {
                 self.fail(guardian, now, error);
             }
         }
@@ -136,9 +184,10 @@ impl ControlLoop<'_, '_> {
         guardian: &mut SessionGuardian<'_, '_>,
         last_now: u64,
         error: GuardianError,
+        mut managed: Option<&mut super::managed::Managed>,
     ) -> Result<(), GuardianError> {
-        // No grace or reply deadline can be measured now. Keep the connection
-        // usable for a bounded report attempt, but do not read another command.
+        // Clock failure makes grace and reply deadlines unusable. Force cleanup
+        // and allow a bounded exit-report attempt without reading another command.
         self.failure.get_or_insert(error);
         guardian.force_cleanup(CleanupReason::ClockFailed);
         let mut first_observation = true;
@@ -151,6 +200,14 @@ impl ControlLoop<'_, '_> {
                         first_observation = false;
                     }
                     if closed {
+                        if let Some(managed) = &mut managed {
+                            let _ = managed.publish(
+                                self.context,
+                                self.preparation,
+                                observation,
+                                guardian.execution_timeout(),
+                            );
+                        }
                         self.close_connection(guardian, last_now);
                         return self.result();
                     }
@@ -171,8 +228,8 @@ impl ControlLoop<'_, '_> {
         if !self.context.connection().can_continue() {
             return;
         }
-        // Replies use the last valid timestamp. A fixed I/O budget bounds this
-        // flush because that timestamp can no longer measure a send timeout.
+        // Keep the last valid timestamp in replies. A fixed turn budget bounds
+        // retries because no send deadline can be checked.
         for _ in 0..CLOCK_FAILURE_FLUSH_TURNS {
             let mut budget = IoBudget::new();
             match self.advance(guardian, observation, last_now, &mut budget) {
@@ -225,9 +282,9 @@ impl ControlLoop<'_, '_> {
         now: u64,
         budget: &mut IoBudget,
     ) -> Result<bool, GuardianError> {
-        // Close is dispatched after this send loop, so its reply is only queued
-        // in that turn. The next turn polls the cleanup state, sends the queued
-        // reply first, then tries to send the report within the same I/O budget.
+        // The send loop runs before command dispatch, so Close's reply is queued
+        // for the next turn. That turn sends it before the cleanup report under
+        // one I/O budget.
         loop {
             if !guardian.has_reply() {
                 self.queue_reply(guardian, observation, now)?;
@@ -382,6 +439,7 @@ impl ControlLoop<'_, '_> {
         supervisor_alive: bool,
         now: u64,
         deadline: Option<u64>,
+        broker_writable: bool,
     ) -> Result<(), GuardianError> {
         // Dispatch can observe worker exit and complete cleanup after the
         // earlier poll. Rebuild the reply from that new state before waiting;
@@ -397,11 +455,17 @@ impl ControlLoop<'_, '_> {
         let connected = self.context.connection().can_continue();
         let mut descriptors = [
             PollFd::new(if connected { control } else { -1 }),
-            PollFd::new(if supervisor_alive { broker } else { -1 }),
+            PollFd::new(if supervisor_alive || broker_writable {
+                broker
+            } else {
+                -1
+            }),
             PollFd::new(if supervisor_alive { signals } else { -1 }),
             PollFd::new(status),
             PollFd::new(pidfd),
         ];
+        descriptors[1].events = (if supervisor_alive { POLLIN } else { 0 })
+            | (if broker_writable { POLLOUT } else { 0 });
         descriptors[0].events = (if guardian.has_reply() {
             POLLOUT
         } else if guardian.accepts_commands() {

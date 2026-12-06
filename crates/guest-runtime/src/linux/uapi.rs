@@ -16,6 +16,8 @@ pub(crate) mod errno {
     #[cfg(feature = "network-ipv4")]
     pub(crate) const ENODEV: i32 = 19;
     pub(crate) const EINVAL: i32 = 22;
+    pub(crate) const ENFILE: i32 = 23;
+    pub(crate) const EMFILE: i32 = 24;
     pub(crate) const EFBIG: i32 = 27;
     pub(crate) const EPIPE: i32 = 32;
     #[cfg(feature = "network-ipv4")]
@@ -148,6 +150,8 @@ pub(crate) mod memory {
     pub(crate) const PROT_WRITE: usize = 2;
     pub(crate) const MAP_PRIVATE: usize = 2;
     pub(crate) const MAP_ANONYMOUS: usize = 0x20;
+    pub(crate) const MADV_DONTNEED: usize = 4;
+    pub(crate) const MADV_DONTFORK: usize = 10;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -156,6 +160,7 @@ pub(crate) mod nr {
     pub(crate) const WRITE: usize = 1;
     pub(crate) const CLOSE: usize = 3;
     pub(crate) const MMAP: usize = 9;
+    pub(crate) const MADVISE: usize = 28;
     #[allow(dead_code)]
     pub(crate) const MPROTECT: usize = 10;
     pub(crate) const MUNMAP: usize = 11;
@@ -280,6 +285,7 @@ pub(crate) mod nr {
     pub(crate) const SENDMSG: usize = 211;
     pub(crate) const RECVMSG: usize = 212;
     pub(crate) const MUNMAP: usize = 215;
+    pub(crate) const MADVISE: usize = 233;
     #[allow(dead_code)]
     pub(crate) const MPROTECT: usize = 226;
     pub(crate) const CLONE: usize = 220;

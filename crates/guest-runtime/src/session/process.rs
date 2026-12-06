@@ -123,6 +123,14 @@ impl<'a> GuardianWorker<'a> {
                     None,
                 )
             }
+            ExecutionKind::Detached => (
+                None,
+                None,
+                None,
+                linux::null_device().context("open detached standard I/O")?,
+                None,
+                None,
+            ),
             ExecutionKind::Piped => {
                 let stdout = Pipe::new().context("create worker stdout")?;
                 let stderr = Pipe::new().context("create worker stderr")?;
@@ -192,16 +200,20 @@ impl<'a> GuardianWorker<'a> {
         })
     }
 
+    pub(super) fn detached(&self) -> bool {
+        self.request.request().execution() == ExecutionKind::Detached
+    }
+
     pub const fn pid(&self) -> i32 {
         self.pid
     }
 
-    pub const fn cleanup_deadline_ms(&self) -> Option<u64> {
+    pub(super) const fn next_child_poll_ms(&self) -> Option<u64> {
         self.children.next_deadline_ms()
     }
 
-    /// Refreshes status without consuming the child's wait status. Cleanup is
-    /// entered on failure or exit, while the original PGID is still pinned.
+    /// WNOWAIT leaves the primary waitable so cleanup can signal its process group.
+    /// After detached exec, reap exited children while live descendants continue.
     pub fn poll(&mut self, now_ms: u64) -> WorkerObservation {
         self.poll_status();
         if self.exit.is_none() && !self.children.worker_reaped() {
@@ -220,8 +232,20 @@ impl<'a> GuardianWorker<'a> {
             self.poll_status();
         }
         self.update_exec_observation();
-        if self.error.is_some() || self.status.failure().is_some() || self.exit.is_some() {
+        let running_detached = self.detached() && self.exec == Some(ExecOutcome::Started);
+        if self.error.is_some()
+            || self.status.failure().is_some()
+            || (self.exit.is_some() && !running_detached)
+        {
             self.begin_cleanup(now_ms);
+        }
+        if running_detached {
+            if let Err(errno) = self.children.reap_exits(now_ms) {
+                self.record_error(GuardianError::System {
+                    operation: "reap detached command descendants",
+                    errno,
+                });
+            }
         }
         self.children.advance(now_ms);
         if self.exit.is_none() {
@@ -263,9 +287,27 @@ impl<'a> GuardianWorker<'a> {
         if self.exec.is_some() || !self.start.requested() || !self.status.closed() {
             return;
         }
+        // The primary can exit before the guardian observes status-pipe EOF. A
+        // normal detached exit still confirms exec. A signaled primary needs an
+        // adopted descendant as evidence that the command ran.
+        let exit_allows_confirmation = match self.exit {
+            None => true,
+            Some(_) if !self.detached() => false,
+            Some(WorkerExit::Exited(_)) => true,
+            Some(WorkerExit::Signaled(_)) => match self.children.has_descendants() {
+                Ok(found) => found,
+                Err(errno) => {
+                    self.record_error(GuardianError::System {
+                        operation: "inspect detached command descendants",
+                        errno,
+                    });
+                    false
+                }
+            },
+        };
         self.exec = Some(
             if self.status.failure().is_some()
-                || self.exit.is_some()
+                || !exit_allows_confirmation
                 || !matches!(self.start, StartDelivery::Sent)
                 || self.error.is_some()
             {
@@ -309,6 +351,7 @@ impl<'a> GuardianWorker<'a> {
         let stderr = self.stderr.take();
         let (fds, count) = match terminal.as_ref() {
             Some(terminal) => ([terminal.raw(), identity.raw(), pidfd.raw(), -1], 3),
+            None if self.detached() => ([identity.raw(), pidfd.raw(), -1, -1], 2),
             None => (
                 [
                     identity.raw(),

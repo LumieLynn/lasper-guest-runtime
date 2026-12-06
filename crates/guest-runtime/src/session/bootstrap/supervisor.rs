@@ -6,12 +6,14 @@ use crate::session::error::SystemResultExt;
 use crate::session::GuardianError;
 
 use crate::linux::signals::Signals;
+use crate::session::broker_channel;
 use crate::SupervisorSignal;
 
 pub(super) struct Supervisor {
     broker: Descriptor,
     signals: Signals,
     status: Cell<Result<SupervisorStatus, GuardianError>>,
+    registered: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,11 +29,16 @@ impl Supervisor {
             broker,
             signals,
             status: Cell::new(Ok(SupervisorStatus::Alive)),
+            registered: Cell::new(false),
         }
     }
 
     pub(super) fn descriptors(&self) -> [i32; 2] {
         [self.broker.raw(), self.signals.raw()]
+    }
+
+    pub(super) fn registered(&self) -> bool {
+        self.registered.get()
     }
 
     pub(super) fn receive_signal(&self) -> Result<Option<SupervisorSignal>, GuardianError> {
@@ -66,12 +73,20 @@ impl Supervisor {
                 return self.status.get();
             }
         }
-        let status = match self.broker.read(&mut [0]) {
-            Err(EAGAIN) => Ok(SupervisorStatus::Alive),
-            Ok(0) => Ok(SupervisorStatus::BrokerDisconnected),
-            Ok(_) => Err(GuardianError::UnexpectedBrokerData),
-            Err(errno) => Err(GuardianError::System {
-                operation: "read broker liveness",
+        let mut byte = [0];
+        let status = match (self.broker.read(&mut byte), byte[0]) {
+            (Err(EAGAIN), _) => Ok(SupervisorStatus::Alive),
+            (Ok(0), _) => Ok(SupervisorStatus::BrokerDisconnected),
+            (Ok(1), broker_channel::REGISTERED) => {
+                self.registered.set(true);
+                Ok(SupervisorStatus::Alive)
+            }
+            (Ok(1), broker_channel::STOP) => Ok(SupervisorStatus::Stopped(
+                crate::linux::uapi::signal::SIGTERM,
+            )),
+            (Ok(_), _) => Err(GuardianError::UnexpectedBrokerData),
+            (Err(errno), _) => Err(GuardianError::System {
+                operation: "read broker channel",
                 errno,
             }),
         };

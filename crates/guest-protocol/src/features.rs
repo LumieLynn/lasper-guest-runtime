@@ -17,6 +17,8 @@ impl FeatureSet {
     pub const WORKER_PIDFD: Self = Self(1 << 0);
     /// Allows Start to carry an explicit execution budget enforced by the guardian.
     pub const EXECUTION_TIMEOUT: Self = Self(1 << 1);
+    /// Allows managed executions with a lifetime independent of the submitting client.
+    pub const MANAGED_EXECUTION: Self = Self(1 << 2);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)

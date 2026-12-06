@@ -4,15 +4,27 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 pub fn protocol() -> NegotiatedProtocol {
+    protocol_with(FeatureSet::EMPTY)
+}
+
+fn protocol_with(features: FeatureSet) -> NegotiatedProtocol {
     negotiate_hello(
-        HelloRequest::new(FeatureSet::EMPTY, ControlLimits::CURRENT).unwrap(),
+        HelloRequest::new(features, ControlLimits::CURRENT).unwrap(),
         HelloOffer::local(ControlLimits::CURRENT),
     )
     .unwrap()
 }
 
 pub fn hello(stream: &mut UnixStream) -> BrokerId {
-    let request = HelloRequest::new(FeatureSet::WORKER_PIDFD, ControlLimits::CURRENT).unwrap();
+    hello_with(stream, FeatureSet::WORKER_PIDFD)
+}
+
+pub fn hello_managed(stream: &mut UnixStream) -> BrokerId {
+    hello_with(stream, FeatureSet::MANAGED_EXECUTION)
+}
+
+fn hello_with(stream: &mut UnixStream, features: FeatureSet) -> BrokerId {
+    let request = HelloRequest::new(features, ControlLimits::CURRENT).unwrap();
     let mut bytes = [0; HELLO_PAYLOAD_BUFFER_BYTES];
     let length = request.encode_payload(&mut bytes).unwrap();
     let header = ControlFrameHeader::new_with_version(
@@ -58,12 +70,36 @@ pub fn request_with_environment<'a>(
     argv: &[&'a str],
     environment: ProcessEnvironment<'a>,
 ) -> PrepareRequestFrame<'a> {
+    request_process(stream, broker, ExecutionKind::Piped, argv, environment)
+}
+
+pub fn request_detached<'a>(
+    stream: &UnixStream,
+    broker: BrokerId,
+    argv: &[&'a str],
+) -> PrepareRequestFrame<'a> {
+    request_process(
+        stream,
+        broker,
+        ExecutionKind::Detached,
+        argv,
+        ProcessEnvironment::default(),
+    )
+}
+
+fn request_process<'a>(
+    stream: &UnixStream,
+    broker: BrokerId,
+    execution: ExecutionKind,
+    argv: &[&'a str],
+    environment: ProcessEnvironment<'a>,
+) -> PrepareRequestFrame<'a> {
     let request = PrepareRequestFrame::new(
         10,
         broker,
         PrepareRequest::new(
             "alice",
-            ExecutionKind::Piped,
+            execution,
             GuestProcess::Command(CommandArgv::new(argv).unwrap()),
             environment,
             None,
@@ -71,7 +107,7 @@ pub fn request_with_environment<'a>(
         .unwrap(),
     );
     let mut payload = vec![0; MAX_CONTROL_FRAME_BYTES as usize];
-    let length = protocol()
+    let length = protocol_for(&request)
         .encode_prepare_frame(&request, &mut payload)
         .unwrap();
     let header = ControlFrameHeader::decode(&payload[..CONTROL_FRAME_HEADER_BYTES]).unwrap();
@@ -96,7 +132,7 @@ pub fn ready(
         "Prepare rejected: {}",
         String::from_utf8_lossy(&frame.payload)
     );
-    let ready = protocol()
+    let ready = protocol_for(request)
         .decode_ready(
             request,
             frame.header,
@@ -108,15 +144,16 @@ pub fn ready(
 }
 
 pub fn start(stream: &UnixStream, request: &PrepareRequestFrame<'_>, ready: &PrepareReadyFrame) {
+    let protocol = protocol_for(request);
     let start = StartFrame::new(
         11,
         StartRequest::new(request, ready.response().preparation_id(), None, None).unwrap(),
     );
     let mut payload = [0; 4096];
-    let (header, length) = protocol().encode_start_frame(&start, &mut payload).unwrap();
+    let (header, length) = protocol.encode_start_frame(&start, &mut payload).unwrap();
     super::wire::send(stream.as_raw_fd(), header, &payload[..length], &[]).unwrap();
     let frame = super::wire::receive(stream.as_raw_fd()).unwrap();
-    protocol()
+    protocol
         .decode_start_accepted(
             start.request_id(),
             request,
@@ -129,9 +166,10 @@ pub fn start(stream: &UnixStream, request: &PrepareRequestFrame<'_>, ready: &Pre
 }
 
 pub fn finish(stream: &UnixStream, request: &PrepareRequestFrame<'_>, ready: &PrepareReadyFrame) {
+    let protocol = protocol_for(request);
     loop {
         let frame = super::wire::receive(stream.as_raw_fd()).unwrap();
-        let exit = protocol()
+        let exit = protocol
             .decode_exit(
                 request,
                 ready.response().preparation_id(),
@@ -144,5 +182,12 @@ pub fn finish(stream: &UnixStream, request: &PrepareRequestFrame<'_>, ready: &Pr
             assert_eq!(exit.report().exit(), Some(ExitStatus::Exited(0)));
             return;
         }
+    }
+}
+
+fn protocol_for(request: &PrepareRequestFrame<'_>) -> NegotiatedProtocol {
+    match request.request().execution() {
+        ExecutionKind::Detached => protocol_with(FeatureSet::MANAGED_EXECUTION),
+        _ => protocol(),
     }
 }

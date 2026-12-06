@@ -38,7 +38,15 @@ impl HelloRequest {
         required_features: crate::FeatureSet,
         limits: ControlLimits,
     ) -> Result<Self, PayloadCodecError> {
-        Self::from_offer(crate::HelloOffer::local(limits), required_features)
+        let mut offer = crate::HelloOffer::local(limits);
+        // Ordinary commands continue to request the legacy contract. Clients
+        // that use managed execution explicitly require the new capability.
+        if !required_features.contains(crate::FeatureSet::MANAGED_EXECUTION) {
+            offer.protocols.max_minor = 0;
+            offer.supported_features =
+                crate::FeatureSet::WORKER_PIDFD.union(crate::FeatureSet::EXECUTION_TIMEOUT);
+        }
+        Self::from_offer(offer, required_features)
     }
 
     pub const fn from_offer(

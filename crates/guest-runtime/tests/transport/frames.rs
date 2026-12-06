@@ -75,16 +75,18 @@ fn send_rights(peer: &mut UnixStream, byte: u8, descriptors: &[i32]) {
     // SAFETY: The aligned control buffer holds this SCM_RIGHTS record. All
     // pointers remain live until sendmsg returns; the kernel duplicates the FD.
     unsafe {
+        let data_bytes = size_of_val(descriptors) as libc::c_uint;
+        let control_bytes = libc::CMSG_SPACE(data_bytes);
+        assert!(control_bytes as usize <= size_of_val(&control));
         let mut message: libc::msghdr = std::mem::zeroed();
         message.msg_iov = &mut iovec;
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = libc::CMSG_SPACE(size_of_val(descriptors) as u32) as usize;
-        assert!(message.msg_controllen <= size_of_val(&control));
+        message.msg_controllen = control_bytes as _;
         let record = libc::CMSG_FIRSTHDR(&message);
         (*record).cmsg_level = libc::SOL_SOCKET;
         (*record).cmsg_type = libc::SCM_RIGHTS;
-        (*record).cmsg_len = libc::CMSG_LEN(size_of_val(descriptors) as u32) as usize;
+        (*record).cmsg_len = libc::CMSG_LEN(data_bytes) as _;
         std::ptr::copy_nonoverlapping(
             descriptors.as_ptr(),
             libc::CMSG_DATA(record).cast::<i32>(),
@@ -156,7 +158,7 @@ fn anchor_only_send_and_backpressure_transfer_rights_once() {
                 message.msg_iov = &mut vector;
                 message.msg_iovlen = 1;
                 message.msg_control = control.as_mut_ptr().cast();
-                message.msg_controllen = size_of_val(&control);
+                message.msg_controllen = size_of_val(&control) as _;
                 let count = libc::recvmsg(peer.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC);
                 assert!(count > 0);
                 assert_eq!(message.msg_flags & libc::MSG_CTRUNC, 0);
@@ -165,8 +167,8 @@ fn anchor_only_send_and_backpressure_transfer_rights_once() {
                     assert_eq!((*record).cmsg_level, libc::SOL_SOCKET);
                     assert_eq!((*record).cmsg_type, libc::SCM_RIGHTS);
                     assert!(bytes.is_empty(), "rights repeated after the anchor");
-                    let slots =
-                        ((*record).cmsg_len - libc::CMSG_LEN(0) as usize) / size_of::<i32>();
+                    let length: usize = (*record).cmsg_len as _;
+                    let slots = (length - libc::CMSG_LEN(0) as usize) / size_of::<i32>();
                     for index in 0..slots {
                         descriptors.push(OwnedFd::from_raw_fd(
                             libc::CMSG_DATA(record)

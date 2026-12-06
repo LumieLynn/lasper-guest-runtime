@@ -5,6 +5,7 @@
 mod dispatch;
 mod driver;
 mod input;
+mod managed;
 mod prepare;
 mod report;
 

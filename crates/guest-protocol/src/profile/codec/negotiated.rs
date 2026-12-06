@@ -63,6 +63,20 @@ impl NegotiatedProtocol {
         Ok(())
     }
 
+    fn validate_execution_kind(
+        &self,
+        request: &PrepareRequest<'_>,
+    ) -> Result<(), PayloadCodecError> {
+        if request.execution() == crate::ExecutionKind::Detached
+            && !self
+                .features()
+                .contains(crate::FeatureSet::MANAGED_EXECUTION)
+        {
+            return Err(PayloadCodecError::InvalidRequest);
+        }
+        Ok(())
+    }
+
     /// Encodes only the JSON payload. Its size must leave room for the control
     /// header within this connection's frame budget.
     pub fn encode_prepare(
@@ -72,6 +86,7 @@ impl NegotiatedProtocol {
     ) -> Result<usize, PayloadCodecError> {
         self.validate_fields(MessageKind::PrepareRequest, Direction::HostToGuest, request)
             .map_err(|_| PayloadCodecError::InvalidRequest)?;
+        self.validate_execution_kind(request)?;
         let length = self.profile().encode_prepare(request, output)?;
         self.validate_payload_size(length)?;
         Ok(length)
@@ -92,6 +107,7 @@ impl NegotiatedProtocol {
             &request,
         )
         .map_err(|_| PayloadCodecError::InvalidRequest)?;
+        self.validate_execution_kind(&request)?;
         Ok(request)
     }
 
@@ -113,6 +129,8 @@ impl NegotiatedProtocol {
         output: &mut [u8],
     ) -> Result<usize, PrepareFrameError> {
         self.validate_prepare_fields(MessageKind::PrepareRequest, Direction::HostToGuest, frame)?;
+        self.validate_execution_kind(frame.request())
+            .map_err(PrepareFrameError::Payload)?;
         let length = self.profile().encode_prepare_frame(frame, output)?;
         let header = ControlFrameHeader::decode(&output[..crate::CONTROL_FRAME_HEADER_BYTES])
             .map_err(PrepareFrameError::Header)?;
@@ -195,8 +213,16 @@ impl NegotiatedProtocol {
             broker,
             scratch,
         )?;
-        if let Err(error) =
-            self.validate_prepare_fields(MessageKind::PrepareRequest, Direction::HostToGuest, frame)
+        if let Err(error) = self
+            .validate_execution_kind(frame.request())
+            .map_err(PrepareFrameError::Payload)
+            .and_then(|()| {
+                self.validate_prepare_fields(
+                    MessageKind::PrepareRequest,
+                    Direction::HostToGuest,
+                    frame,
+                )
+            })
         {
             storage.invalidate();
             return Err(error);

@@ -47,7 +47,7 @@ impl WorkerChannels {
                 .map_err(|errno| WorkerFailure::new(WorkerStage::Descriptors, errno))?;
             linux::worker_signals()
                 .map_err(|errno| WorkerFailure::new(WorkerStage::Signals, errno))?;
-            let terminal = self.output.is_none();
+            let terminal = request.request().execution() == ExecutionKind::Terminal;
             linux::setup_session(terminal.then_some(&self.input))
                 .map_err(|errno| WorkerFailure::new(WorkerStage::Session, errno))?;
             self.input

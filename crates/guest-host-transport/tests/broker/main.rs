@@ -30,9 +30,10 @@ fn main() {
                 .unwrap();
         }
         let directory = std::ffi::CString::new(arguments[2].as_bytes()).unwrap();
+        let page_size = unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize;
         // SAFETY: this single-threaded child has no children or retained FD
         // owners. It exits immediately after the broker releases its sessions.
-        let result = unsafe { lasper_guest_runtime::broker::run(&directory) };
+        let result = unsafe { lasper_guest_runtime::broker::run(&directory, page_size) };
         if let Err(error) = result {
             eprintln!("host connector broker fixture: {error:?}");
         }

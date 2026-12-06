@@ -1,8 +1,8 @@
 use crate::transport::{GuestControlStream, IoBudget};
 use core::task::Poll;
 use lasper_guest_protocol::{
-    PreparationControl, PreparationControlFrame, PreparationId, PrepareReadyFrame,
-    PrepareRequestFrame, StartAcceptedFrame, StartFrame,
+    managed::ExecutionTimeout, PreparationControl, PreparationControlFrame, PreparationId,
+    PrepareReadyFrame, PrepareRequestFrame, StartAcceptedFrame, StartFrame,
 };
 
 use super::process::GuardianWorker;
@@ -11,6 +11,9 @@ use super::{
     CleanupProgress, CleanupReason, ExecOutcome, GuardianError, SessionAction, SessionConnection,
     SessionLifecycle, SessionPhase, StartDecision, WorkerBootstrap, WorkerObservation,
 };
+
+// Detached Start can outlive the host connection even without an execution timeout.
+const DETACHED_EXEC_CONFIRMATION_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuardianObservation {
@@ -31,6 +34,8 @@ pub struct SessionGuardian<'a, 'control> {
     ready_frame: Option<PrepareReadyFrame>,
     completed_ready: Option<PrepareReadyFrame>,
     execution_deadline_ms: Option<u64>,
+    execution_timeout: ExecutionTimeout,
+    exec_confirmation_deadline_ms: Option<u64>,
 }
 
 impl<'a, 'control> SessionGuardian<'a, 'control> {
@@ -61,7 +66,13 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
             ready_frame: None,
             completed_ready: None,
             execution_deadline_ms: None,
+            execution_timeout: ExecutionTimeout::NotStarted,
+            exec_confirmation_deadline_ms: None,
         })
+    }
+
+    pub(super) fn detached(&self) -> bool {
+        self.worker.detached()
     }
 
     pub const fn pid(&self) -> i32 {
@@ -76,20 +87,31 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
         self.session.phase()
     }
 
+    pub const fn execution_timeout(&self) -> ExecutionTimeout {
+        self.execution_timeout
+    }
+
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        let lifecycle = match self.phase() {
+        let phase = self.phase();
+        let execution = match phase {
+            SessionPhase::Starting | SessionPhase::Running => self.execution_deadline_ms,
+            _ => None,
+        };
+        let transition = match phase {
             SessionPhase::Preparing
             | SessionPhase::Prepared
             | SessionPhase::DeliveringReady
             | SessionPhase::AwaitingStart => Some(self.session.deadline_ms()),
-            SessionPhase::Starting | SessionPhase::Running => self.execution_deadline_ms,
+            SessionPhase::Starting => self.exec_confirmation_deadline_ms,
+            SessionPhase::Running if self.detached() => self.worker.next_child_poll_ms(),
             SessionPhase::Closing | SessionPhase::CleanupPending => {
-                self.worker.cleanup_deadline_ms()
+                self.worker.next_child_poll_ms()
             }
-            SessionPhase::Closed => None,
+            SessionPhase::Running | SessionPhase::Closed => None,
         };
         [
-            lifecycle,
+            execution,
+            transition,
             self.pending.as_ref().map(|reply| reply.deadline_ms()),
         ]
         .into_iter()
@@ -116,8 +138,8 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
         self.pending.is_some()
     }
 
-    /// The event loop supplies its monotonic clock. It must continue polling
-    /// CleanupPending sessions; a timeout or closed client does not reap a child.
+    /// Uses the event loop's monotonic clock and advances worker cleanup.
+    /// A timeout or closed connection does not reap children, so polling must continue.
     pub fn poll(&mut self, now_ms: u64) -> Result<GuardianObservation, GuardianError> {
         if matches!(self.phase(), SessionPhase::Starting | SessionPhase::Running)
             && self
@@ -133,6 +155,14 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
             self.worker.begin_cleanup(now_ms);
         }
         let worker = self.worker.poll(now_ms);
+        if self.phase() == SessionPhase::Starting
+            && worker.exec.is_none()
+            && self
+                .exec_confirmation_deadline_ms
+                .is_some_and(|deadline| now_ms >= deadline)
+        {
+            self.fail(now_ms, CleanupReason::StartOutcomeUnknown);
+        }
         if self.phase() == SessionPhase::Preparing && worker.prepared {
             let action = self
                 .session
@@ -140,25 +170,38 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
                 .map_err(GuardianError::Lifecycle)?;
             self.perform(action, now_ms);
         }
-        // Preserve an explicit exec failure. Otherwise, a known exit does not
-        // require an earlier Running observation to complete the session.
+        // Keep a reported exec failure visible after exit. A known exit can
+        // complete the session even if no Running observation was sent.
         let action = match (self.phase(), worker.exec) {
             (SessionPhase::Starting, Some(ExecOutcome::Failed { errno })) => self
                 .session
                 .exec_outcome(ExecOutcome::Failed { errno })
                 .map_err(GuardianError::Lifecycle)?,
             _ if worker.failure.is_some() => self.session.worker_failed(),
-            _ if worker.exit.is_some() => self.session.worker_exited(),
             _ if worker.error.is_some() => {
                 self.session.fail(CleanupReason::WorkerObservationFailed)
             }
-            (SessionPhase::Starting, Some(outcome)) => self
-                .session
-                .exec_outcome(outcome)
-                .map_err(GuardianError::Lifecycle)?,
+            (SessionPhase::Starting, Some(outcome))
+                if self.worker.detached() || worker.exit.is_none() =>
+            {
+                self.session
+                    .exec_outcome(outcome)
+                    .map_err(GuardianError::Lifecycle)?
+            }
+            _ if worker.exit.is_some()
+                && !(self.worker.detached() && self.phase() == SessionPhase::Running) =>
+            {
+                self.session.worker_exited()
+            }
             _ => SessionAction::Noop,
         };
         self.perform(action, now_ms);
+        if self.worker.detached()
+            && self.phase() == SessionPhase::Running
+            && worker.cleanup == CleanupProgress::Complete
+        {
+            self.session.tree_exited();
+        }
         match (self.phase(), worker.cleanup) {
             (SessionPhase::Closing | SessionPhase::CleanupPending, CleanupProgress::Complete) => {
                 self.session
@@ -293,6 +336,9 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
     }
 
     pub(super) fn fail(&mut self, now_ms: u64, reason: CleanupReason) {
+        if reason == CleanupReason::ClientClosed {
+            return self.connection_closed(now_ms, SessionConnection::Client);
+        }
         let action = self.session.fail(reason);
         self.perform(action, now_ms);
     }
@@ -309,11 +355,16 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
         self.worker.force_cleanup();
     }
 
-    /// Handles control EOF or the broker-liveness pipe closing. The event loop
-    /// keeps this owner alive until poll reports Closed, including Pending cleanup.
+    /// Handles control EOF or broker-channel closure. The event loop retains this
+    /// owner through Pending cleanup and releases it when poll reports Closed.
     pub fn connection_closed(&mut self, now_ms: u64, connection: SessionConnection) {
-        let action = self.session.connection_closed(connection);
-        self.perform(action, now_ms);
+        let survives_disconnect = connection == SessionConnection::Client
+            && self.worker.detached()
+            && matches!(self.phase(), SessionPhase::Starting | SessionPhase::Running);
+        if !survives_disconnect {
+            let action = self.session.connection_closed(connection);
+            self.perform(action, now_ms);
+        }
         if connection == SessionConnection::Client {
             self.pending.take();
         }
@@ -342,6 +393,8 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
                     ))
             })
             .transpose()?;
+        let execution_timeout =
+            ExecutionTimeout::from_millis(frame.request().execution_timeout_ms());
         let request_id = frame.request_id();
         let token = PreparationControl::new(
             frame.request().broker_id(),
@@ -358,6 +411,7 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
                 return Err(GuardianError::NotPrepared);
             }
         };
+        self.execution_timeout = execution_timeout;
         if let Err(error) = self.worker.start(&start) {
             let action = self
                 .session
@@ -367,6 +421,10 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
             return Err(error);
         }
         self.execution_deadline_ms = execution_deadline_ms;
+        if self.detached() {
+            self.exec_confirmation_deadline_ms =
+                Some(now_ms.saturating_add(DETACHED_EXEC_CONFIRMATION_MS));
+        }
         Ok(StartAcceptedFrame::new(request_id, token))
     }
 

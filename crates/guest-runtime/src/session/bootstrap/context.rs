@@ -9,7 +9,7 @@ use super::hello::CompletedHello;
 use super::supervisor::{Supervisor, SupervisorStatus};
 use crate::SupervisorSignal;
 
-/// Process-local authority to create one worker after broker Go and Hello.
+/// Process-local authority to create one worker after broker admission and the Hello exchange.
 /// The connection, broker liveness and signal FD stay with this guardian.
 pub struct GuardianContext {
     connection: GuestControlStream,
@@ -77,7 +77,11 @@ impl GuardianContext {
         self.supervisor.receive_signal()
     }
 
-    /// A consumed stop or broker EOF remains observable on later loop iterations.
+    /// The broker has recorded this managed execution and can answer queries for it.
+    pub(in crate::session) fn registered(&self) -> bool {
+        self.supervisor.registered()
+    }
+
     pub fn supervisor_status(&self) -> Result<SupervisorStatus, GuardianError> {
         self.supervisor.status()
     }
@@ -100,8 +104,8 @@ impl GuardianContext {
                 actual: request.broker_id(),
             });
         }
-        // Ready exports all endpoints together. Reject before forking rather
-        // than creating a worker whose descriptors cannot reach the host.
+        // Ready transfers every execution endpoint in one frame. Check descriptor
+        // capacity before fork so the host can receive them all together.
         let required = lasper_guest_protocol::PrepareReady::descriptor_count_for(
             request.request().execution(),
         );

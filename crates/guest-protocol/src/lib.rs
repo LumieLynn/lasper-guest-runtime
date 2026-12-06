@@ -14,10 +14,12 @@
 //! message. Process supervision and cleanup belong to the guest guardian.
 
 mod control;
+pub mod endpoint;
 mod features;
 mod identity;
 mod identity_channel;
 mod json;
+pub mod managed;
 mod messages;
 mod prepare;
 pub mod profile;

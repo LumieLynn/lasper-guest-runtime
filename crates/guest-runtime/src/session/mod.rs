@@ -9,6 +9,7 @@
 
 mod account;
 mod bootstrap;
+pub(crate) mod broker_channel;
 mod children;
 mod control;
 mod error;
@@ -22,7 +23,8 @@ mod reply;
 mod status;
 mod worker;
 
-pub use bootstrap::{GuardianBootstrap, GuardianContext, SupervisorStatus, GUARDIAN_START_BYTE};
+pub use bootstrap::{GuardianBootstrap, GuardianContext, SupervisorStatus};
+pub use broker_channel::GUARDIAN_START_BYTE;
 pub use children::CleanupProgress;
 pub use error::GuardianError;
 pub use guardian::{GuardianObservation, SessionGuardian};

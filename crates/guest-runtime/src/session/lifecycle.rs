@@ -330,6 +330,11 @@ impl SessionLifecycle {
         }
     }
 
+    pub(super) fn tree_exited(&mut self) {
+        debug_assert_eq!(self.state, State::Running);
+        self.state = State::Closed(CleanupReason::WorkerExited);
+    }
+
     pub fn worker_exited(&mut self) -> SessionAction {
         match self.state {
             State::Preparing | State::Prepared | State::DeliveringReady | State::AwaitingStart => {

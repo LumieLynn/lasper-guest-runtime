@@ -1,6 +1,112 @@
 use lasper_guest_protocol::*;
 
 #[test]
+fn management_response_can_describe_more_than_255_records() {
+    let broker = BrokerId::new([1; 16]);
+    let bytes = managed::response_header(broker, 300);
+    assert_eq!(bytes[20..], 300u32.to_le_bytes());
+    assert_eq!(managed::decode_response_header(bytes), Some((broker, 300)));
+}
+
+#[test]
+fn failed_launch_status_requires_a_positive_errno() {
+    use managed::{Launch, Status, Tree};
+
+    let status = Status {
+        preparation: PreparationId::new([1; 16]),
+        launch: Launch::Failed(2),
+        primary: None,
+        tree: Tree::Active,
+    };
+    assert_eq!(Status::decode(status.encode()), Some(status));
+
+    for errno in [0_i32, -1] {
+        let mut bytes = status.encode();
+        bytes[17..21].copy_from_slice(&errno.to_le_bytes());
+        assert_eq!(Status::decode(bytes), None);
+    }
+}
+
+#[test]
+fn managed_execution_timeout_preserves_not_started_unbounded_and_duration() {
+    use managed::ExecutionTimeout;
+
+    for timeout in [
+        ExecutionTimeout::NotStarted,
+        ExecutionTimeout::Unbounded,
+        ExecutionTimeout::AfterMillis(1),
+        ExecutionTimeout::AfterMillis(180_000),
+        ExecutionTimeout::AfterMillis(MAX_EXECUTION_TIMEOUT_MS),
+    ] {
+        assert_eq!(ExecutionTimeout::decode(timeout.encode()), Some(timeout));
+    }
+
+    assert_eq!(
+        ExecutionTimeout::decode([3; managed::EXECUTION_TIMEOUT_BYTES]),
+        None
+    );
+    assert_eq!(
+        ExecutionTimeout::decode({
+            let mut bytes = ExecutionTimeout::Unbounded.encode();
+            bytes[1] = 1;
+            bytes
+        }),
+        None
+    );
+    assert_eq!(
+        ExecutionTimeout::decode({
+            let mut bytes = [0; managed::EXECUTION_TIMEOUT_BYTES];
+            bytes[0] = 2;
+            bytes[1..].copy_from_slice(&(MAX_EXECUTION_TIMEOUT_MS + 1).to_le_bytes());
+            bytes
+        }),
+        None
+    );
+}
+
+#[test]
+fn command_preview_preserves_arguments_and_truncates_at_utf8_boundaries() {
+    use managed::{CommandPreview, COMMAND_PREVIEW_BYTES};
+
+    let argv = CommandArgv::new(&["/bin/echo", "two words", "雪"]).unwrap();
+    let preview = CommandPreview::from_argv(&argv).unwrap();
+    assert_eq!(preview.as_bytes(), b"/bin/echo\0two words\0\xe9\x9b\xaa");
+    let mut encoded = [0; managed::COMMAND_PREVIEW_HEADER_BYTES + COMMAND_PREVIEW_BYTES];
+    let length = preview.encode_into(&mut encoded).unwrap();
+    assert_eq!(CommandPreview::decode(&encoded[..length]), Some(preview));
+
+    let argv = CommandArgv::new(&["/bin/echo", "雪"]).unwrap();
+    let mut boundary = [0; b"/bin/echo".len() + 1];
+    let (length, truncated) = argv.write_nul_separated_prefix_into(&mut boundary).unwrap();
+    assert_eq!(&boundary[..length], b"/bin/echo");
+    assert!(truncated);
+
+    let long_argument = "雪".repeat(1300);
+    let argv = CommandArgv::new(&["/bin/echo", &long_argument]).unwrap();
+    let preview = CommandPreview::from_argv(&argv).unwrap();
+    assert_eq!(preview.as_bytes().len(), COMMAND_PREVIEW_BYTES);
+    assert!(preview.is_truncated());
+    let arguments: Vec<_> = preview.as_bytes().split(|byte| *byte == 0).collect();
+    assert_eq!(arguments[0], b"/bin/echo");
+    assert_eq!(
+        std::str::from_utf8(arguments[1]).unwrap().len() % "雪".len(),
+        0
+    );
+
+    let payload = br#"{"user":"root","execution":"piped","process":{"command":["/bin/echo","\u96ea"]},"environment":[]}"#;
+    let request = protocol()
+        .decode_prepare(payload, &mut [0; MAX_PREPARE_UNESCAPE_BYTES])
+        .unwrap();
+    let GuestProcess::Command(argv) = request.process() else {
+        panic!("expected command");
+    };
+    assert_eq!(
+        CommandPreview::from_argv(argv).unwrap().as_bytes(),
+        b"/bin/echo\0\xe9\x9b\xaa"
+    );
+}
+
+#[test]
 fn prepare_environment_requires_valid_json_string_encoding() {
     for byte in 0..0x20u8 {
         let mut payload = br#"{"user":"root","execution":"piped","process":"login_shell","environment":[{"name":"VALUE","value":"a"#.to_vec();

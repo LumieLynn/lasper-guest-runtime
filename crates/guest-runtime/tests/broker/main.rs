@@ -35,7 +35,8 @@ fn main() {
             unsafe { libc::umask(mask) };
         }
         let path = CString::new(arguments[2].as_bytes()).unwrap();
-        let result = unsafe { lasper_guest_runtime::broker::run(&path) };
+        let page_size = unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize;
+        let result = unsafe { lasper_guest_runtime::broker::run(&path, page_size) };
         if let Some(mask) = mask {
             assert_eq!(unsafe { libc::umask(mask) }, mask, "launch umask changed");
         }
