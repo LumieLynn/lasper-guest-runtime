@@ -46,24 +46,19 @@ fn pty() -> (OwnedFd, OwnedFd) {
     );
     unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
 }
-fn attributes(fd: i32) -> libc::termios {
-    let mut value = MaybeUninit::uninit();
-    assert_eq!(unsafe { libc::tcgetattr(fd, value.as_mut_ptr()) }, 0);
-    unsafe { value.assume_init() }
-}
 
 async fn relay_preserves_binary_data_resizes_and_restores_on_cancellation() {
     let mut phase = "setup";
     let result = timeout(Duration::from_secs(5), async {
         let (host_master, host_slave) = pty();
-        let original = attributes(host_slave.as_raw_fd());
+        let original = read_attributes(host_slave.as_raw_fd()).unwrap();
         let check = host_slave.try_clone().unwrap();
         let terminal = Terminal {
             file: File::from(host_slave),
             original,
         };
         let (guest_master, guest_slave) = pty();
-        let mut raw = attributes(guest_slave.as_raw_fd());
+        let mut raw = read_attributes(guest_slave.as_raw_fd()).unwrap();
         unsafe { libc::cfmakeraw(&mut raw) };
         assert_eq!(
             unsafe { libc::tcsetattr(guest_slave.as_raw_fd(), libc::TCSANOW, &raw) },
@@ -75,7 +70,7 @@ async fn relay_preserves_binary_data_resizes_and_restores_on_cancellation() {
         phase = "enter raw mode";
         // Wait for raw mode before sending bytes which canonical mode
         // would interpret (including Ctrl-C and Ctrl-D).
-        while attributes(check.as_raw_fd()).c_lflag & libc::ICANON != 0 {
+        while read_attributes(check.as_raw_fd()).unwrap().c_lflag & libc::ICANON != 0 {
             tokio::task::yield_now().await;
         }
         let payload: Vec<u8> = (0..65_536).map(|n| (n % 256) as u8).collect();
@@ -111,7 +106,7 @@ async fn relay_preserves_binary_data_resizes_and_restores_on_cancellation() {
         phase = "restore terminal";
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        let restored = attributes(check.as_raw_fd());
+        let restored = read_attributes(check.as_raw_fd()).unwrap();
         assert_eq!(restored.c_lflag, original.c_lflag);
         assert_eq!(restored.c_iflag, original.c_iflag);
         assert_eq!(restored.c_oflag, original.c_oflag);
@@ -125,7 +120,7 @@ async fn relay_drains_final_output_and_restores_on_guest_exit() {
     timeout(Duration::from_secs(3), async {
         use std::io::Write;
         let (host_master, host_slave) = pty();
-        let original = attributes(host_slave.as_raw_fd());
+        let original = read_attributes(host_slave.as_raw_fd()).unwrap();
         let check = host_slave.try_clone().unwrap();
         let terminal = Terminal {
             file: File::from(host_slave),
@@ -135,7 +130,7 @@ async fn relay_drains_final_output_and_restores_on_guest_exit() {
         let mut guest = File::from(guest_slave);
         let task = tokio::spawn(async move { terminal.relay(guest_master).await });
         let mut host = Fd::new(host_master, ReadEio::PtyEof).unwrap();
-        while attributes(check.as_raw_fd()).c_lflag & libc::ICANON != 0 {
+        while read_attributes(check.as_raw_fd()).unwrap().c_lflag & libc::ICANON != 0 {
             tokio::task::yield_now().await;
         }
         guest.write_all(b"final guest output").unwrap();
@@ -144,7 +139,10 @@ async fn relay_drains_final_output_and_restores_on_guest_exit() {
         host.read_exact(&mut output).await.unwrap();
         assert_eq!(&output, b"final guest output");
         task.await.unwrap().unwrap();
-        assert_eq!(attributes(check.as_raw_fd()).c_lflag, original.c_lflag);
+        assert_eq!(
+            read_attributes(check.as_raw_fd()).unwrap().c_lflag,
+            original.c_lflag
+        );
     })
     .await
     .unwrap();

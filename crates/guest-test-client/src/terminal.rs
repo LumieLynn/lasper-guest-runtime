@@ -30,14 +30,8 @@ impl Terminal {
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(crate::paths::CONTROLLING_TERMINAL)
             .context("interactive mode requires a controlling host terminal")?;
-        let mut original = MaybeUninit::uninit();
-        if unsafe { libc::tcgetattr(file.as_raw_fd(), original.as_mut_ptr()) } < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(Self {
-            file,
-            original: unsafe { original.assume_init() },
-        })
+        let original = read_attributes(file.as_raw_fd())?;
+        Ok(Self { file, original })
     }
     pub fn size(&self) -> Result<TerminalSize> {
         size(self.file.as_raw_fd())
@@ -96,6 +90,16 @@ impl Drop for Restore {
         unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.original) };
     }
 }
+
+fn read_attributes(fd: i32) -> io::Result<libc::termios> {
+    // musl's tcgetattr leaves the libc-only entries in c_cc untouched.
+    let mut attributes = MaybeUninit::<libc::termios>::zeroed();
+    if unsafe { libc::tcgetattr(fd, attributes.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { attributes.assume_init() })
+}
+
 fn size(fd: i32) -> Result<TerminalSize> {
     let mut window = MaybeUninit::<libc::winsize>::uninit();
     if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, window.as_mut_ptr()) } < 0 {
