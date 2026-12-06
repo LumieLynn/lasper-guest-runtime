@@ -22,6 +22,25 @@ enum Action {
     Exec(ExecOptions),
     /// Open the selected guest account's login shell
     Shell(TargetOptions),
+    /// List, inspect or stop managed executions
+    Session {
+        #[command(flatten)]
+        target: TargetOptions,
+        #[command(subcommand)]
+        operation: Management,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum Management {
+    /// Show all active executions and recently retained results
+    List,
+    Inspect {
+        id: lasper_guest_protocol::managed::ExecutionId,
+    },
+    Stop {
+        id: lasper_guest_protocol::managed::ExecutionId,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -44,6 +63,9 @@ struct ExecOptions {
     /// Use an interactive PTY; requires a host terminal
     #[arg(long)]
     tty: bool,
+    /// Return an execution ID and leave the command running in the guest
+    #[arg(short = 'd', long, conflicts_with = "tty")]
+    detach: bool,
     /// Limit execution to this many seconds (default: unlimited)
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=MAX_EXECUTION_TIMEOUT_MS / 1000))]
     timeout: Option<u64>,
@@ -62,12 +84,41 @@ fn absolute_guest_path(value: &str) -> Result<String, &'static str> {
 
 #[derive(Debug)]
 pub struct Args {
-    pub machine: String,
-    pub user: String,
-    pub socket: String,
-    pub tty: bool,
-    pub execution_timeout: Option<Duration>,
-    pub command: Vec<String>,
+    pub(super) target: Target,
+    pub(super) invocation: Invocation,
+}
+
+#[derive(Debug)]
+pub(super) struct Target {
+    pub(super) machine: String,
+    pub(super) user: String,
+    pub(super) socket: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Invocation {
+    Process(Process),
+    Management(lasper_guest_protocol::managed::Request),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Process {
+    pub(super) program: Program,
+    pub(super) stdio: Stdio,
+    pub(super) execution_timeout: Option<Duration>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Program {
+    LoginShell,
+    Argv(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Stdio {
+    Terminal,
+    Piped,
+    Detached,
 }
 
 impl Args {
@@ -80,31 +131,61 @@ impl Args {
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
-        let (target, tty, command, execution_timeout) =
-            match Cli::try_parse_from(arguments)?.command {
-                Action::Exec(options) => (
+        let (target, invocation) = match Cli::try_parse_from(arguments)?.command {
+            Action::Exec(options) => {
+                if options
+                    .command
+                    .first()
+                    .is_some_and(|path| !path.starts_with('/'))
+                {
+                    let mut cli = Cli::command();
+                    cli.build();
+                    return Err(cli.find_subcommand_mut("exec").unwrap().error(
+                        ErrorKind::ValueValidation,
+                        "the guest executable must be an absolute path",
+                    ));
+                }
+                let stdio = if options.tty {
+                    Stdio::Terminal
+                } else if options.detach {
+                    Stdio::Detached
+                } else {
+                    Stdio::Piped
+                };
+                (
                     options.target,
-                    options.tty,
-                    options.command,
-                    options.timeout.map(Duration::from_secs),
-                ),
-                Action::Shell(target) => (target, true, Vec::new(), None),
-            };
-        if command.first().is_some_and(|path| !path.starts_with('/')) {
-            let mut cli = Cli::command();
-            cli.build();
-            return Err(cli.find_subcommand_mut("exec").unwrap().error(
-                ErrorKind::ValueValidation,
-                "the guest executable must be an absolute path",
-            ));
-        }
+                    Invocation::Process(Process {
+                        program: Program::Argv(options.command),
+                        stdio,
+                        execution_timeout: options.timeout.map(Duration::from_secs),
+                    }),
+                )
+            }
+            Action::Shell(target) => (
+                target,
+                Invocation::Process(Process {
+                    program: Program::LoginShell,
+                    stdio: Stdio::Terminal,
+                    execution_timeout: None,
+                }),
+            ),
+            Action::Session { target, operation } => {
+                use lasper_guest_protocol::managed::Request;
+                let request = match operation {
+                    Management::List => Request::List,
+                    Management::Inspect { id } => Request::Inspect(id),
+                    Management::Stop { id } => Request::Stop(id),
+                };
+                (target, Invocation::Management(request))
+            }
+        };
         Ok(Self {
-            machine: target.machine,
-            user: target.user,
-            socket: target.socket,
-            tty,
-            execution_timeout,
-            command,
+            target: Target {
+                machine: target.machine,
+                user: target.user,
+                socket: target.socket,
+            },
+            invocation,
         })
     }
 }

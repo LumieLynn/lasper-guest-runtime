@@ -16,6 +16,7 @@ use tokio::io::{unix::AsyncFd, AsyncRead, AsyncWrite, ReadBuf};
 /// closes the local endpoints and can terminate a writer or PTY foreground group.
 #[derive(Debug)]
 pub enum SessionIo {
+    Detached,
     Terminal(PtyMaster),
     Pipes {
         stdout: PipeReader,
@@ -26,6 +27,7 @@ pub enum SessionIo {
 impl SessionIo {
     pub(crate) fn from_ready(io: crate::PreparedIo) -> io::Result<Self> {
         match io {
+            crate::PreparedIo::Detached => Ok(Self::Detached),
             crate::PreparedIo::Terminal(fd) => {
                 Ok(Self::Terminal(PtyMaster(Fd::new(fd, ReadEio::PtyEof)?)))
             }

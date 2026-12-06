@@ -104,7 +104,8 @@ pub(super) async fn run(
         frame_deadline: None,
         write_deadline: None,
         cleanup_deadline: None,
-        detached: false,
+        owner_gone: false,
+        start_result_abandoned: false,
     };
     if let Err(error) = owner.worker.observe() {
         owner.fail(error.into(), None);
@@ -131,14 +132,16 @@ struct Owner<'payload> {
     pending: Option<PendingRequest>,
     operation: Option<Operation>,
     queued: Option<Command>,
-    // Cleanup replaces the outstanding request, whose reply can still arrive.
-    // Retain submission facts from that reply without resuming its operation.
+    // Cleanup can replace a request already in flight. Keep its expected reply
+    // so a late Start result can still update submission status.
     retired: Option<ExpectedReply>,
     cleanup: Option<CleanupRequest>,
     frame_deadline: Option<Instant>,
     write_deadline: Option<Instant>,
     cleanup_deadline: Option<Instant>,
-    detached: bool,
+    owner_gone: bool,
+    // Detached Start can continue after its caller stops awaiting the result.
+    start_result_abandoned: bool,
 }
 
 impl Owner<'_> {
@@ -174,12 +177,18 @@ impl Owner<'_> {
         commands: &mut mpsc::Receiver<Command>,
     ) -> Result<(), BrokerSessionError> {
         loop {
-            if matches!(self.phase(), SessionPhase::Finished) {
+            if self.start_result_abandoned || matches!(self.phase(), SessionPhase::Finished) {
                 self.wire_state.disconnect();
                 return Ok(());
             }
-            if commands.is_closed() && !self.detached {
-                self.detached = true;
+            if commands.is_closed() && !self.owner_gone {
+                if self.request.request().execution()
+                    == lasper_guest_protocol::ExecutionKind::Detached
+                {
+                    self.wire_state.disconnect();
+                    return Ok(());
+                }
+                self.owner_gone = true;
                 if self.phase() != SessionPhase::Closing {
                     self.begin_cleanup(CleanupRequest {
                         kind: if self.state.borrow().submission
@@ -221,7 +230,7 @@ impl Owner<'_> {
                         None => pending().await,
                     }
                 } => { self.queued.take(); }
-                command = commands.recv(), if self.queued.is_none() && !self.detached => {
+                command = commands.recv(), if self.queued.is_none() && !self.owner_gone => {
                     if let Some(command) = command { self.command(command)?; }
                 }
                 event = self.connection.control().advance_io() => {

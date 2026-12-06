@@ -77,9 +77,9 @@ pub struct StartOptions {
     pub execution_timeout: Option<Duration>,
 }
 
-/// Dropping the handle requests cleanup but does not wait for it. The host
-/// observes cleanup for the configured budget; the guardian remains responsible
-/// for reaping after the host stops waiting.
+/// Dropping an attached handle requests cleanup and observes it for up to the
+/// configured cleanup-observation period. Dropping a detached handle closes the
+/// host connection while the guest guardian keeps owning the process tree.
 #[must_use]
 pub struct BrokerSession {
     preparation: PreparationId,

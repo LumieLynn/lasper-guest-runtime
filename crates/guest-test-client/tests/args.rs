@@ -2,33 +2,52 @@ use super::*;
 fn parse(args: &[&str]) -> Result<Args, clap::Error> {
     Args::try_parse_from(std::iter::once("lasper-guest-test-client").chain(args.iter().copied()))
 }
+
+fn process(args: Args) -> (Target, Process) {
+    let Args { target, invocation } = args;
+    match invocation {
+        Invocation::Process(process) => (target, process),
+        Invocation::Management(_) => panic!("expected process invocation"),
+    }
+}
+
 #[test]
 fn command_arguments_are_not_reparsed() {
-    let args = parse(&[
-        "exec",
-        "--machine",
-        "demo",
-        "--",
-        "/bin/bash",
-        "-c",
-        "printf '%s' \"$1\"",
-        "--user",
-    ])
-    .unwrap();
-    assert_eq!(
-        args.command,
-        ["/bin/bash", "-c", "printf '%s' \"$1\"", "--user"]
+    let (target, process) = process(
+        parse(&[
+            "exec",
+            "--machine",
+            "demo",
+            "--",
+            "/bin/bash",
+            "-c",
+            "printf '%s' \"$1\"",
+            "--user",
+        ])
+        .unwrap(),
     );
-    assert_eq!(args.user, "root");
-    assert!(!args.tty);
-    assert_eq!(args.execution_timeout, None);
+    assert_eq!(
+        process.program,
+        Program::Argv(vec![
+            "/bin/bash".into(),
+            "-c".into(),
+            "printf '%s' \"$1\"".into(),
+            "--user".into(),
+        ])
+    );
+    assert_eq!(target.user, "root");
+    assert_eq!(process.stdio, Stdio::Piped);
+    assert_eq!(process.execution_timeout, None);
 }
+
 #[test]
 fn account_shell_is_interactive_without_a_command() {
-    let args = parse(&["shell", "--machine", "demo", "--user", "alice"]).unwrap();
-    assert!(args.tty && args.command.is_empty());
-    assert_eq!(args.user, "alice");
-    assert_eq!(args.execution_timeout, None);
+    let (target, process) =
+        process(parse(&["shell", "--machine", "demo", "--user", "alice"]).unwrap());
+    assert_eq!(process.program, Program::LoginShell);
+    assert_eq!(process.stdio, Stdio::Terminal);
+    assert_eq!(target.user, "alice");
+    assert_eq!(process.execution_timeout, None);
 }
 
 #[test]
@@ -39,9 +58,12 @@ fn exec_accepts_a_positive_timeout_with_or_without_a_pty() {
             arguments.push("--tty");
         }
         arguments.extend(["--", "/bin/sleep", "120"]);
-        let args = parse(&arguments).unwrap();
-        assert_eq!(args.execution_timeout, Some(Duration::from_secs(180)));
-        assert_eq!(args.tty, tty);
+        let (_, process) = process(parse(&arguments).unwrap());
+        assert_eq!(process.execution_timeout, Some(Duration::from_secs(180)));
+        assert_eq!(
+            process.stdio,
+            if tty { Stdio::Terminal } else { Stdio::Piped }
+        );
     }
 }
 
@@ -76,18 +98,24 @@ fn exec_rejects_invalid_or_excessive_timeouts() {
 #[test]
 fn exec_accepts_the_protocols_largest_whole_second_timeout() {
     let maximum = MAX_EXECUTION_TIMEOUT_MS / 1000;
-    let args = parse(&[
-        "exec",
-        "--machine",
-        "demo",
-        "--timeout",
-        &maximum.to_string(),
-        "--",
-        "/bin/true",
-    ])
-    .unwrap();
-    assert_eq!(args.execution_timeout, Some(Duration::from_secs(maximum)));
+    let (_, process) = process(
+        parse(&[
+            "exec",
+            "--machine",
+            "demo",
+            "--timeout",
+            &maximum.to_string(),
+            "--",
+            "/bin/true",
+        ])
+        .unwrap(),
+    );
+    assert_eq!(
+        process.execution_timeout,
+        Some(Duration::from_secs(maximum))
+    );
 }
+
 #[test]
 fn rejects_incomplete_or_ambiguous_invocations() {
     for args in [
@@ -122,23 +150,58 @@ fn help_is_available_for_root_and_subcommands() {
 
 #[test]
 fn guest_help_arguments_are_not_client_help() {
-    let args = parse(&[
+    let (target, process) = process(
+        parse(&[
+            "exec",
+            "--machine",
+            "demo",
+            "--",
+            "/bin/sh",
+            "--help",
+            "--user",
+            "other",
+            "--timeout",
+            "0",
+        ])
+        .unwrap(),
+    );
+    assert_eq!(target.user, "root");
+    assert_eq!(
+        process.program,
+        Program::Argv(vec![
+            "/bin/sh".into(),
+            "--help".into(),
+            "--user".into(),
+            "other".into(),
+            "--timeout".into(),
+            "0".into(),
+        ])
+    );
+    assert_eq!(process.execution_timeout, None);
+}
+
+#[test]
+fn detached_commands_and_management_parse_separately() {
+    let (_, process) =
+        process(parse(&["exec", "--machine", "demo", "-d", "--", "/bin/true"]).unwrap());
+    assert_eq!(process.stdio, Stdio::Detached);
+    assert!(parse(&[
         "exec",
         "--machine",
         "demo",
+        "-d",
+        "--tty",
         "--",
-        "/bin/sh",
-        "--help",
-        "--user",
-        "other",
-        "--timeout",
-        "0",
+        "/bin/true"
     ])
-    .unwrap();
-    assert_eq!(args.user, "root");
+    .is_err());
+    let id = "12".repeat(32);
+    let stop = parse(&["session", "--machine", "demo", "stop", &id]).unwrap();
     assert_eq!(
-        args.command,
-        ["/bin/sh", "--help", "--user", "other", "--timeout", "0"]
+        stop.invocation,
+        Invocation::Management(lasper_guest_protocol::managed::Request::Stop(
+            id.parse().unwrap()
+        ))
     );
-    assert_eq!(args.execution_timeout, None);
+    assert!(parse(&["session", "--machine", "demo", "inspect", "invalid"]).is_err());
 }

@@ -11,11 +11,13 @@ use tokio::{
     time::Instant,
 };
 
-/// Unique control owner. Drop wakes the driver to request cleanup without waiting
-/// for its report. Data descriptors and snapshot receivers do not keep it alive.
+/// Unique control owner. Drop wakes the driver without waiting for its report.
+/// The driver requests cleanup for attached sessions and lets detached executions
+/// continue. Data descriptors and snapshot receivers do not keep it alive.
 pub struct Session {
     pub(super) inner: BrokerSession,
     pub(super) info: RuntimeInfo,
+    pub(super) managed_execution: bool,
     pub(super) close_once: Mutex<bool>,
 }
 
@@ -30,6 +32,16 @@ impl fmt::Debug for Session {
 impl Session {
     pub fn runtime_info(&self) -> &RuntimeInfo {
         &self.info
+    }
+
+    /// Returns the cross-connection ID for managed executions. Attached sessions
+    /// are not registered with the management endpoint and return `None`.
+    pub fn managed_execution_id(&self) -> Option<lasper_guest_protocol::managed::ExecutionId> {
+        self.managed_execution
+            .then_some(lasper_guest_protocol::managed::ExecutionId {
+                broker: self.info.hello.response().broker_id(),
+                preparation: self.inner.preparation_id(),
+            })
     }
 
     pub fn observation(&self) -> &WorkerObservation {
@@ -51,9 +63,11 @@ impl Session {
         self.inner.recheck_until(deadline).await
     }
 
-    /// Rechecks identity before submitting Start. Acceptance does not confirm
-    /// exec; Unknown cannot be retried safely. Cancelling after submission asks
-    /// the driver to close the session because execution may already have begun.
+    /// Rechecks identity before submitting Start. The reply confirms acceptance,
+    /// while a later observation reports the exec result.
+    ///
+    /// If this future is cancelled after submission, an attached execution is
+    /// closed. A detached execution keeps running and remains queryable by ID.
     pub async fn start(
         &mut self,
         options: StartOptions,
@@ -62,8 +76,8 @@ impl Session {
         self.inner.start_until(options, deadline).await
     }
 
-    /// Requests cleanup once and waits for its report. Drain data descriptors
-    /// concurrently so a command writing output can make progress.
+    /// Requests cleanup once and waits for its report. Drain the command's output
+    /// endpoints concurrently so it can make progress while cleanup is pending.
     pub async fn close(&self) -> Completion {
         {
             let mut closed = self.close_once.lock().await;

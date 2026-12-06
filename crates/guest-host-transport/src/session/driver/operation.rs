@@ -127,8 +127,8 @@ impl Owner<'_> {
         &mut self,
         observed: io::Result<WorkerObservation>,
     ) -> Result<(), BrokerSessionError> {
-        // Identity errors make Start unsafe, but the control stream may still
-        // carry the guardian's account of worker exit and descendant cleanup.
+        // An identity error blocks Start. The control stream can still report
+        // worker exit and descendant cleanup.
         let observed = match observed.and_then(|observed| {
             self.connection.recheck()?;
             Ok(observed)
@@ -282,6 +282,10 @@ impl Owner<'_> {
     }
 
     pub(super) fn abandon_start(&mut self) -> Result<(), BrokerSessionError> {
+        if self.request.request().execution() == lasper_guest_protocol::ExecutionKind::Detached {
+            self.start_result_abandoned = true;
+            return Ok(());
+        }
         self.begin_cleanup(CleanupRequest {
             kind: PreparationControlKind::Close,
             deadline: Instant::now() + self.timeouts.cleanup_observation,

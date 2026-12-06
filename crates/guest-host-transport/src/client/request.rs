@@ -23,6 +23,7 @@ pub enum Program {
 pub enum Stdio {
     Terminal { size: TerminalSize },
     Piped,
+    Detached,
 }
 impl ProcessSpec {
     pub(super) fn wire(&self) -> Result<PrepareRequest<'_>, RequestError> {
@@ -44,6 +45,7 @@ impl ProcessSpec {
         let (execution, size) = match self.stdio {
             Stdio::Terminal { size } => (ExecutionKind::Terminal, Some(size)),
             Stdio::Piped => (ExecutionKind::Piped, None),
+            Stdio::Detached => (ExecutionKind::Detached, None),
         };
         PrepareRequest::new(&self.user, execution, process, environment, size)
             .map_err(|e| invalid("process", e))

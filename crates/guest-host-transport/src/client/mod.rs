@@ -19,7 +19,10 @@ use crate::{
     BrokerConnectError, BrokerConnection, BrokerSession, MachineTarget, NegotiatedHello, SessionIo,
 };
 use error::invalid;
-use lasper_guest_protocol::{ControlLimits, PrepareReady};
+use lasper_guest_protocol::{
+    managed::{CommandPreview, ExecutionTimeout},
+    BrokerId, ControlLimits, PrepareReady,
+};
 use std::sync::Arc;
 use tokio::{sync::Mutex, time::Instant};
 
@@ -32,6 +35,19 @@ pub struct GuestClient {
 #[derive(Clone, Debug)]
 pub struct RuntimeInfo {
     pub hello: NegotiatedHello,
+}
+
+/// Result of one managed-execution request. List returns a status snapshot,
+/// while Inspect and Stop return at most one status. The command preview and
+/// timeout are present only when Inspect finds an execution.
+#[derive(Debug)]
+pub struct ManagedResponse {
+    pub broker: BrokerId,
+    pub statuses: Vec<lasper_guest_protocol::managed::Status>,
+    /// Preview accompanying an `Inspect` response that matched an execution.
+    pub command: Option<CommandPreview>,
+    /// Timeout state accompanying an `Inspect` response that matched an execution.
+    pub execution_timeout: Option<ExecutionTimeout>,
 }
 
 pub use crate::session::StartOptions;
@@ -87,20 +103,35 @@ impl GuestClient {
         &self.target
     }
 
-    async fn connect(&self, deadline: Instant) -> Result<BrokerConnection, BrokerConnectError> {
+    async fn connect(
+        &self,
+        deadline: Instant,
+        required: lasper_guest_protocol::FeatureSet,
+    ) -> Result<BrokerConnection, BrokerConnectError> {
         BrokerConnection::connect_with_features(
             Arc::clone(&self.target),
             &self.options.endpoint,
             self.options.control_limits,
-            self.options.required_features,
+            self.options.required_features.union(required),
             deadline.min(Instant::now() + self.options.timeouts.connect_hello),
         )
         .await
     }
 
+    /// Lists, inspects, or stops managed executions in the selected guest.
+    pub async fn manage(
+        &self,
+        request: lasper_guest_protocol::managed::Request,
+        deadline: Instant,
+    ) -> std::io::Result<ManagedResponse> {
+        crate::connection::manage(&self.target, &self.options.endpoint, request, deadline).await
+    }
+
     /// Exchanges Hello on a fresh connection without creating a worker.
     pub async fn probe(&self, deadline: Instant) -> Result<RuntimeInfo, BrokerConnectError> {
-        let connection = self.connect(deadline).await?;
+        let connection = self
+            .connect(deadline, lasper_guest_protocol::FeatureSet::EMPTY)
+            .await?;
         Ok(RuntimeInfo {
             hello: connection.hello(),
         })
@@ -116,8 +147,17 @@ impl GuestClient {
     ) -> Result<Prepared, PrepareError> {
         let deadline = deadline.min(Instant::now() + self.options.timeouts.prepare);
         let request = spec.wire().map_err(PrepareError::InvalidRequest)?;
+        let managed_execution =
+            request.execution() == lasper_guest_protocol::ExecutionKind::Detached;
         let connection = self
-            .connect(deadline)
+            .connect(
+                deadline,
+                if managed_execution {
+                    lasper_guest_protocol::FeatureSet::MANAGED_EXECUTION
+                } else {
+                    lasper_guest_protocol::FeatureSet::EMPTY
+                },
+            )
             .await
             .map_err(PrepareError::Connect)?;
         let info = RuntimeInfo {
@@ -177,6 +217,7 @@ impl GuestClient {
             session: Session {
                 inner,
                 info,
+                managed_execution,
                 close_once: Mutex::new(false),
             },
             io,

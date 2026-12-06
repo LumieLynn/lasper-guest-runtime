@@ -96,6 +96,7 @@ impl<'payload> PreparedWorker<'payload> {
         match (self.terminal.take(), self.pipes.take()) {
             (Some(pty), None) => PreparedIo::Terminal(pty),
             (None, Some((stdout, stderr))) => PreparedIo::Pipes { stdout, stderr },
+            (None, None) if self.ready.descriptor_count() == 2 => PreparedIo::Detached,
             _ => unreachable!("prepared data descriptors were already delivered"),
         }
     }
@@ -178,6 +179,7 @@ fn verify_terminal(terminal: BorrowedFd<'_>, worker: &WorkerProcess) -> io::Resu
 /// Data descriptors received in Ready. These do not retain the control owner.
 #[derive(Debug)]
 pub enum PreparedIo {
+    Detached,
     Terminal(OwnedFd),
     Pipes { stdout: OwnedFd, stderr: OwnedFd },
 }

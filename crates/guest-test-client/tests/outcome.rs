@@ -122,10 +122,41 @@ fn session_failures_are_not_mistaken_for_successful_commands() {
 }
 
 #[test]
-fn exec_failure_and_unknown_start_remain_errors() {
-    for (execution, reason) in [
-        (ExecutionStatus::Failed { errno: 2 }, ExitReason::ExecFailed),
-        (ExecutionStatus::Unknown, ExitReason::StartOutcomeUnknown),
+fn exec_failures_and_unknown_start_have_distinct_cli_statuses() {
+    for (execution, reason, expected) in [
+        (
+            ExecutionStatus::Failed {
+                errno: libc::ENOENT,
+            },
+            ExitReason::ExecFailed,
+            127,
+        ),
+        (
+            ExecutionStatus::Failed {
+                errno: libc::ENOTDIR,
+            },
+            ExitReason::ExecFailed,
+            127,
+        ),
+        (
+            ExecutionStatus::Failed {
+                errno: libc::EACCES,
+            },
+            ExitReason::ExecFailed,
+            126,
+        ),
+        (
+            ExecutionStatus::Failed {
+                errno: libc::ENOEXEC,
+            },
+            ExitReason::ExecFailed,
+            126,
+        ),
+        (
+            ExecutionStatus::Unknown,
+            ExitReason::StartOutcomeUnknown,
+            125,
+        ),
     ] {
         let report = ExitReport::new(
             execution,
@@ -134,7 +165,8 @@ fn exec_failure_and_unknown_start_remain_errors() {
             reason,
         )
         .unwrap();
-        assert!(exit_status(report).is_err());
+        let error = exit_status(report).unwrap_err().context("execution ID");
+        assert_eq!(error_status(&error), expected);
     }
 }
 

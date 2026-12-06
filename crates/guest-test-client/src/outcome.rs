@@ -2,6 +2,29 @@ use anyhow::{bail, Context, Result};
 use lasper_guest_host_transport::{Completion, StartSubmission};
 use lasper_guest_protocol::{ExecutionStatus, ExitReason, ExitReport, ExitStatus};
 
+#[derive(Debug)]
+pub struct ExecFailure(pub i32);
+
+impl std::fmt::Display for ExecFailure {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            output,
+            "guest command could not be executed: {}",
+            std::io::Error::from_raw_os_error(self.0)
+        )
+    }
+}
+
+impl std::error::Error for ExecFailure {}
+
+pub fn error_status(error: &anyhow::Error) -> u8 {
+    match error.downcast_ref::<ExecFailure>() {
+        Some(ExecFailure(libc::ENOENT | libc::ENOTDIR)) => 127,
+        Some(_) => 126,
+        None => 125,
+    }
+}
+
 pub fn interrupted_start(
     status: Result<u8>,
     submission: StartSubmission,
@@ -35,6 +58,11 @@ fn exit_status(report: ExitReport) -> Result<u8> {
             ExitStatus::Exited(code) => code,
             ExitStatus::Signaled(signal) => 128 + signal,
         });
+    }
+    if let (ExitReason::ExecFailed, ExecutionStatus::Failed { errno }) =
+        (report.reason(), report.execution())
+    {
+        return Err(ExecFailure(errno).into());
     }
     let failure = match report.reason() {
         ExitReason::WorkerExited => "guest command exit could not be confirmed",

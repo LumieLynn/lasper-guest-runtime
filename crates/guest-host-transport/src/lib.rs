@@ -57,9 +57,9 @@ use stream::{HandshakeError, ReceivedControlFrame, UnixControlStream};
 pub use target::{MachineRegistration, MachineTarget, MachineTargetSource};
 
 pub use client::{
-    open_shell, ClientOptions, ClientTimeouts, GuestClient, PrepareCapacityError, PrepareError,
-    Prepared, ProcessSpec, Program, RequestError, RuntimeInfo, Session, ShellOpenError,
-    StartOptions, Stdio, DEFAULT_ENDPOINT,
+    open_shell, ClientOptions, ClientTimeouts, GuestClient, ManagedResponse, PrepareCapacityError,
+    PrepareError, Prepared, ProcessSpec, Program, RequestError, RuntimeInfo, Session,
+    ShellOpenError, StartOptions, Stdio, DEFAULT_ENDPOINT,
 };
 pub use io::{PipeReader, PtyMaster, SessionIo};
 pub use lasper_guest_protocol::{
