@@ -14,6 +14,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
 
+const REGISTRY_STRESS_FILE_LIMIT: libc::rlim_t = 4096;
+
 fn concurrent(privileged: bool) {
     let mut broker = Broker::spawn(privileged);
     let mut first = broker.connect();
@@ -416,6 +418,33 @@ fn failed_admission(privileged: bool) {
 }
 
 fn registry_growth(privileged: bool) {
+    if privileged {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0,
+            "get privileged test process file descriptor limit: {}",
+            std::io::Error::last_os_error()
+        );
+        assert!(
+            limit.rlim_max >= REGISTRY_STRESS_FILE_LIMIT,
+            "privileged registry stress test requires RLIMIT_NOFILE of at least {REGISTRY_STRESS_FILE_LIMIT}, soft limit is {}, hard limit is {}",
+            limit.rlim_cur,
+            limit.rlim_max
+        );
+        if limit.rlim_cur < REGISTRY_STRESS_FILE_LIMIT {
+            limit.rlim_cur = REGISTRY_STRESS_FILE_LIMIT;
+            assert_eq!(
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) },
+                0,
+                "raise privileged test process file descriptor limit: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
     let mut broker = Broker::spawn(privileged);
     let mut connections = Vec::new();
     let mut paused = PausedGuardians(Vec::new());
