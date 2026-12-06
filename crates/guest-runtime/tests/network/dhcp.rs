@@ -145,10 +145,18 @@ fn classless_routes_take_precedence_and_concatenate_overloaded_options() {
     let mut packet = ack(&[
         (3, &[192, 0, 2, 254]),
         (33, &[198, 51, 100, 0, 192, 0, 2, 254]),
-        (52, &[1]),
-        (121, &[0, 192, 0]),
+        (52, &[3]),
+        (12, b"guest"),
+        (121, &[0, 192]),
     ]);
-    packet[108..113].copy_from_slice(&[121, 2, 2, 1, 255]);
+    let mut file = &mut packet[108..236];
+    put(&mut file, 121, &[0]);
+    put(&mut file, 12, b".");
+    file[0] = 255;
+    let mut sname = &mut packet[44..108];
+    put(&mut sname, 12, b"test");
+    put(&mut sname, 121, &[2, 1]);
+    sname[0] = 255;
     let lease = lease(&packet);
     assert_eq!(
         lease.routes(),
@@ -159,6 +167,7 @@ fn classless_routes_take_precedence_and_concatenate_overloaded_options() {
         }]
     );
     assert_eq!(lease.broadcast, Ipv4Addr::new(192, 0, 2, 255));
+    assert_eq!(lease.hostname.bytes(), b"guest.test");
 }
 
 #[test]

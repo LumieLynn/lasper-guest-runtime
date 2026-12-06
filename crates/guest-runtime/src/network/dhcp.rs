@@ -1,11 +1,10 @@
 //! The bounded DHCPv4 wire format and lease timers for one Ethernet client.
 
-use core::net::Ipv4Addr;
+use core::{net::Ipv4Addr, ops::Range};
 
 const BOOTP_BYTES: usize = 236;
 const COOKIE: [u8; 4] = [99, 130, 83, 99];
 pub(super) const MAX_PACKET_BYTES: usize = 2_048;
-const MAX_OPTION_BYTES: usize = MAX_PACKET_BYTES;
 pub(super) const MAX_ROUTES: usize = MAX_PACKET_BYTES / 5;
 pub(super) const MAX_NTP_SERVERS: usize = MAX_PACKET_BYTES / 4;
 
@@ -250,22 +249,20 @@ impl Reply {
         }
         let options = Options::parse(packet)?;
         if options
-            .client
-            .as_slice()
+            .get(OptionKind::Client)
             .is_some_and(|value| value != client.identifier())
         {
             return None;
         }
-        let message = match options.message.u8()? {
-            2 => Message::Offer,
-            5 => Message::Ack,
-            6 => Message::Nak,
+        let message = match options.get(OptionKind::Message)? {
+            [2] => Message::Offer,
+            [5] => Message::Ack,
+            [6] => Message::Nak,
             _ => return None,
         };
         let address = ipv4(packet.get(16..20)?)?;
         let server = options
-            .server
-            .ipv4()
+            .ipv4(OptionKind::Server)
             .filter(|address| is_unicast(*address))?;
         if message != Message::Nak && !is_unicast(address) {
             return None;
@@ -283,28 +280,25 @@ impl Reply {
         if self.message != Message::Ack {
             return None;
         }
-        let mask = self
-            .options
-            .mask
-            .u32()
+        let options = &self.options;
+        let mask = options
+            .u32(OptionKind::Mask)
             .or_else(|| default_subnet_mask(self.address))?;
         let prefix = mask.leading_ones() as u8;
         if prefix == 0 || mask != u32::MAX << (32 - prefix) {
             return None;
         }
-        let lifetime = u64::from(self.options.lifetime.u32()?) * 1_000;
+        let lifetime = options.u32(OptionKind::Lifetime)?;
+        let infinite = lifetime == u32::MAX;
+        let lifetime = u64::from(lifetime) * 1_000;
         if lifetime == 0 {
             return None;
         }
-        let mut renew = self
-            .options
-            .renew
-            .u32()
+        let mut renew = options
+            .u32(OptionKind::Renew)
             .map_or(lifetime / 2, |value| u64::from(value) * 1_000);
-        let mut rebind = self
-            .options
-            .rebind
-            .u32()
+        let mut rebind = options
+            .u32(OptionKind::Rebind)
             .map_or(lifetime * 7 / 8, |value| u64::from(value) * 1_000);
         if rebind == 0 || rebind >= lifetime {
             rebind = lifetime * 7 / 8;
@@ -315,12 +309,10 @@ impl Reply {
         if renew >= rebind {
             rebind = lifetime * 7 / 8;
         }
-        let infinite = self.options.lifetime.u32() == Some(u32::MAX);
         let mut ntp = [UNSPECIFIED; MAX_NTP_SERVERS];
         for (address, bytes) in ntp.iter_mut().zip(
-            self.options
-                .ntp
-                .as_slice()
+            options
+                .get(OptionKind::Ntp)
                 .filter(|bytes| bytes.len().is_multiple_of(4))
                 .unwrap_or_default()
                 .as_chunks::<4>()
@@ -331,10 +323,8 @@ impl Reply {
         let mut lease = Lease {
             address: self.address,
             prefix,
-            broadcast: self
-                .options
-                .broadcast
-                .ipv4()
+            broadcast: options
+                .ipv4(OptionKind::Broadcast)
                 .unwrap_or_else(|| Ipv4Addr::from_bits(self.address.to_bits() | !mask)),
             server: self.server,
             renew_at: if infinite {
@@ -352,25 +342,22 @@ impl Reply {
             } else {
                 now.saturating_add(lifetime)
             },
-            hostname: Text::new(self.options.hostname.as_slice().unwrap_or_default(), |b| {
+            hostname: Text::new(options.get(OptionKind::Hostname).unwrap_or_default(), |b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')
             }),
-            timezone: Text::new(self.options.timezone.as_slice().unwrap_or_default(), |b| {
+            timezone: Text::new(options.get(OptionKind::Timezone).unwrap_or_default(), |b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+')
             }),
             ntp,
             routes: [EMPTY_ROUTE; MAX_ROUTES],
             route_count: 0,
         };
-        if let Some(classless) = self
-            .options
-            .classless
-            .as_slice()
+        if let Some(classless) = options
+            .get(OptionKind::Classless)
             .filter(|bytes| classless_routes_valid(bytes))
             .or_else(|| {
-                self.options
-                    .private_classless
-                    .as_slice()
+                options
+                    .get(OptionKind::PrivateClassless)
                     .filter(|bytes| classless_routes_valid(bytes))
             })
         {
@@ -391,10 +378,8 @@ impl Reply {
                 bytes = &rest[length + 4..];
             }
         } else {
-            let static_routes = self
-                .options
-                .static_routes
-                .as_slice()
+            let static_routes = options
+                .get(OptionKind::StaticRoutes)
                 .filter(|bytes| bytes.len().is_multiple_of(8))
                 .unwrap_or_default();
             for route in static_routes.as_chunks::<8>().0 {
@@ -413,7 +398,7 @@ impl Reply {
                     gateway: ipv4(&route[4..])?,
                 })?;
             }
-            if let Some(router) = self.options.router_address() {
+            if let Some(router) = options.router_address() {
                 lease.push_route(Route {
                     gateway: router,
                     ..EMPTY_ROUTE
@@ -481,132 +466,115 @@ pub(super) fn elapsed_secs(started: u64, now: u64) -> u16 {
         .min(u64::from(u16::MAX)) as u16
 }
 
+#[derive(Clone, Copy)]
+enum OptionKind {
+    Mask,
+    Router,
+    Hostname,
+    Broadcast,
+    StaticRoutes,
+    Ntp,
+    Lifetime,
+    Message,
+    Server,
+    Renew,
+    Rebind,
+    Client,
+    Timezone,
+    Classless,
+    PrivateClassless,
+}
+
+impl OptionKind {
+    const COUNT: usize = Self::PrivateClassless as usize + 1;
+
+    fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::Mask,
+            3 => Self::Router,
+            12 => Self::Hostname,
+            28 => Self::Broadcast,
+            33 => Self::StaticRoutes,
+            42 => Self::Ntp,
+            51 => Self::Lifetime,
+            53 => Self::Message,
+            54 => Self::Server,
+            58 => Self::Renew,
+            59 => Self::Rebind,
+            61 => Self::Client,
+            101 => Self::Timezone,
+            121 => Self::Classless,
+            249 => Self::PrivateClassless,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
-struct OptionData<const N: usize> {
-    bytes: [u8; N],
-    length: usize,
-    present: bool,
-}
-
-impl<const N: usize> Default for OptionData<N> {
-    fn default() -> Self {
-        Self {
-            bytes: [0; N],
-            length: 0,
-            present: false,
-        }
-    }
-}
-
-impl<const N: usize> OptionData<N> {
-    fn append(&mut self, value: &[u8]) -> Option<()> {
-        let end = self.length.checked_add(value.len())?;
-        self.bytes.get_mut(self.length..end)?.copy_from_slice(value);
-        self.length = end;
-        self.present = true;
-        Some(())
-    }
-
-    fn as_slice(&self) -> Option<&[u8]> {
-        self.present.then_some(&self.bytes[..self.length])
-    }
-
-    fn u8(&self) -> Option<u8> {
-        let [value] = self.as_slice()? else {
-            return None;
-        };
-        Some(*value)
-    }
-
-    fn u32(&self) -> Option<u32> {
-        Some(u32::from_be_bytes(self.as_slice()?.try_into().ok()?))
-    }
-
-    fn ipv4(&self) -> Option<Ipv4Addr> {
-        ipv4(self.as_slice()?)
-    }
-}
-
-#[derive(Debug, Default, Eq, PartialEq)]
 struct Options {
-    message: OptionData<MAX_OPTION_BYTES>,
-    client: OptionData<MAX_OPTION_BYTES>,
-    server: OptionData<MAX_OPTION_BYTES>,
-    mask: OptionData<MAX_OPTION_BYTES>,
-    router: OptionData<MAX_OPTION_BYTES>,
-    broadcast: OptionData<MAX_OPTION_BYTES>,
-    lifetime: OptionData<MAX_OPTION_BYTES>,
-    renew: OptionData<MAX_OPTION_BYTES>,
-    rebind: OptionData<MAX_OPTION_BYTES>,
-    overload: OptionData<MAX_OPTION_BYTES>,
+    bytes: [u8; MAX_PACKET_BYTES],
+    ranges: [Option<Range<usize>>; OptionKind::COUNT],
     rapid_commit: bool,
-    hostname: OptionData<MAX_OPTION_BYTES>,
-    timezone: OptionData<MAX_OPTION_BYTES>,
-    ntp: OptionData<MAX_OPTION_BYTES>,
-    static_routes: OptionData<MAX_OPTION_BYTES>,
-    classless: OptionData<MAX_OPTION_BYTES>,
-    private_classless: OptionData<MAX_OPTION_BYTES>,
 }
 
 impl Options {
     fn parse(packet: &[u8]) -> Option<Self> {
-        let mut options = Self::default();
-        options.extend(packet.get(BOOTP_BYTES + 4..)?, true)?;
-        let overload = options
-            .overload
-            .u8()
-            .filter(|value| (1..=3).contains(value))
-            .unwrap_or(0);
-        if overload & 1 != 0 {
-            options.extend(&packet[108..236], false)?;
+        if packet.len() > MAX_PACKET_BYTES {
+            return None;
         }
-        if overload & 2 != 0 {
-            options.extend(&packet[44..108], false)?;
-        }
-        Some(options)
+        // All option areas lie in the same packet. Measure each option first so
+        // even interleaved fragments can be copied once into contiguous ranges.
+        let mut lengths = [None; OptionKind::COUNT];
+        let mut rapid_commit = false;
+        visit_options(packet, |code, value| {
+            if let Some(kind) = OptionKind::from_code(code) {
+                *lengths[kind as usize].get_or_insert(0) += value.len();
+            }
+            rapid_commit |= code == 80 && value.is_empty();
+        })?;
+        let mut offset = 0;
+        let ranges = lengths.map(|length| {
+            length.map(|length| {
+                let start = offset;
+                offset += length;
+                start..offset
+            })
+        });
+        let mut cursors = ranges
+            .each_ref()
+            .map(|range| range.as_ref().map_or(0, |range| range.start));
+        let mut bytes = [0; MAX_PACKET_BYTES];
+        visit_options(packet, |code, value| {
+            if let Some(kind) = OptionKind::from_code(code) {
+                let cursor = &mut cursors[kind as usize];
+                let end = *cursor + value.len();
+                bytes[*cursor..end].copy_from_slice(value);
+                *cursor = end;
+            }
+        })?;
+        Some(Self {
+            bytes,
+            ranges,
+            rapid_commit,
+        })
     }
 
-    fn extend(&mut self, mut data: &[u8], primary: bool) -> Option<()> {
-        while let Some((&kind, rest)) = data.split_first() {
-            match kind {
-                0 => {
-                    data = rest;
-                    continue;
-                }
-                255 => return Some(()),
-                _ => {}
-            }
-            let (&len, rest) = rest.split_first()?;
-            let (value, rest) = rest.split_at_checked(usize::from(len))?;
-            data = rest;
-            match kind {
-                1 => self.mask.append(value)?,
-                3 => self.router.append(value)?,
-                12 => self.hostname.append(value)?,
-                28 => self.broadcast.append(value)?,
-                33 => self.static_routes.append(value)?,
-                42 => self.ntp.append(value)?,
-                51 => self.lifetime.append(value)?,
-                52 if primary => self.overload.append(value)?,
-                53 => self.message.append(value)?,
-                54 => self.server.append(value)?,
-                58 => self.renew.append(value)?,
-                59 => self.rebind.append(value)?,
-                61 => self.client.append(value)?,
-                80 if value.is_empty() => self.rapid_commit = true,
-                101 => self.timezone.append(value)?,
-                121 => self.classless.append(value)?,
-                249 => self.private_classless.append(value)?,
-                _ => {}
-            }
-        }
-        None
+    fn get(&self, kind: OptionKind) -> Option<&[u8]> {
+        let range = self.ranges[kind as usize].as_ref()?;
+        Some(&self.bytes[range.clone()])
+    }
+
+    fn u32(&self, kind: OptionKind) -> Option<u32> {
+        Some(u32::from_be_bytes(self.get(kind)?.try_into().ok()?))
+    }
+
+    fn ipv4(&self, kind: OptionKind) -> Option<Ipv4Addr> {
+        ipv4(self.get(kind)?)
     }
 
     fn router_address(&self) -> Option<Ipv4Addr> {
         let bytes = self
-            .router
-            .as_slice()
+            .get(OptionKind::Router)
             .filter(|bytes| !bytes.is_empty() && bytes.len().is_multiple_of(4))?;
         bytes
             .as_chunks::<4>()
@@ -616,6 +584,48 @@ impl Options {
             .map(Ipv4Addr::from)
             .find(|address| is_unicast(*address))
     }
+}
+
+fn visit_options(packet: &[u8], mut visit: impl FnMut(u8, &[u8])) -> Option<()> {
+    let mut overload = 0;
+    let mut overload_len = 0;
+    visit_area(packet.get(BOOTP_BYTES + 4..)?, |code, value| {
+        if code == 52 {
+            overload_len += value.len();
+            if let [mode] = value {
+                overload = *mode;
+            }
+        } else {
+            visit(code, value);
+        }
+    })?;
+    // Only the primary area declares overload. RFC 3396 concatenates fragments
+    // in options, file, then sname order, regardless of their packet offsets.
+    if overload_len == 1 && (1..=3).contains(&overload) {
+        if overload & 1 != 0 {
+            visit_area(&packet[108..236], &mut visit)?;
+        }
+        if overload & 2 != 0 {
+            visit_area(&packet[44..108], visit)?;
+        }
+    }
+    Some(())
+}
+
+fn visit_area(mut data: &[u8], mut visit: impl FnMut(u8, &[u8])) -> Option<()> {
+    while let Some((&code, rest)) = data.split_first() {
+        match code {
+            0 => data = rest,
+            255 => return Some(()),
+            _ => {
+                let (&len, rest) = rest.split_first()?;
+                let (value, rest) = rest.split_at_checked(usize::from(len))?;
+                visit(code, value);
+                data = rest;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

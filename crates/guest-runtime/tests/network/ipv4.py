@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Exercise host0 IPv4 and its diagnostics in disposable namespaces."""
 
+from contextlib import suppress
 import ctypes
 import errno
 from functools import partial
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import socket
@@ -421,6 +423,69 @@ def exercise_crash(root, driver, server):
     print("guest IPv4: wait states, UDP conflict recovery and unexpected exit diagnostics passed", flush=True)
 
 
+def exercise_broker_exit(root, driver, server, runtime):
+    runtime_dir = root / "var/opt/lasper"
+    lease = runtime_dir / "host0.lease"
+    dhcp_routes = ("route", "show", "dev", "host0", "proto", "dhcp")
+    acquire(server, 120)
+    wait_for(lambda: host0_status(root, "bound"))
+    assert lease.is_file() and GUEST in addresses(driver)
+    assert network_state(driver, *dhcp_routes)
+    init, = children(driver)
+    broker, = children(init)
+    client, = children(broker)
+    command = [runtime, "--broker", runtime_dir]
+
+    with (
+        os.fdopen(os.pidfd_open(broker), "rb") as broker_fd,
+        os.fdopen(os.pidfd_open(client), "rb") as client_fd,
+    ):
+        # Keep the network child alive after the broker dies so the takeover
+        # attempt happens while the child still owns the lease and lock.
+        signal.pidfd_send_signal(client_fd.fileno(), signal.SIGSTOP)
+        try:
+            status = Path(f"/proc/{client}/status")
+            wait_for(lambda: "State:\tT" in status.read_text())
+            signal.pidfd_send_signal(broker_fd.fileno(), signal.SIGKILL)
+            assert select.select([broker_fd], [], [], 8)[0], "broker did not exit"
+
+            rejected = subprocess.run(command, capture_output=True, text=True, timeout=5)
+            lock_error = f"create broker listener (errno {errno.EAGAIN})"
+            assert rejected.returncode != 0 and lock_error in rejected.stderr, rejected
+        finally:
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(client_fd.fileno(), signal.SIGCONT)
+
+        release, sender, _ = receive(server, 7)
+        assert release[12:16] == socket.inet_aton(GUEST) and sender[0] == GUEST
+        assert select.select([client_fd], [], [], 8)[0], "network child did not exit"
+
+    assert not lease.exists()
+    assert GUEST not in addresses(driver)
+    routes = network_state(driver, *dhcp_routes)
+    assert not routes, routes
+
+    with subprocess.Popen(command) as replacement:
+        try:
+            def connects():
+                if (code := replacement.poll()) is not None:
+                    raise subprocess.CalledProcessError(code, command)
+                return connection.connect_ex(listener) == 0
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                listener = str(runtime_dir / "guest-exec.sock")
+                wait_for(connects)
+        finally:
+            replacement.terminate()
+            try:
+                replacement.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                replacement.kill()
+                raise
+    assert replacement.returncode == 0, replacement.returncode
+    print("guest IPv4: broker death preserves the runtime lock through lease cleanup", flush=True)
+
+
 def exercise_unicast_acquisition(root, driver, server, send_reply):
     for request_kind, reply_kind in ((1, 2), (3, 5)):
         request, _, _ = receive(server, request_kind, "255.255.255.255")
@@ -643,6 +708,7 @@ def main():
     print("guest IPv4: namespace ownership without a host inode reference passed", flush=True)
     for mode in ("init", "wrap", "broker", "crash"):
         scenario(runtime, mode)
+    scenario(runtime, "init", partial(exercise_broker_exit, runtime=runtime))
     for description, send_reply in (
         ("Ethernet unicast", send_unicast_frame),
         ("UDP unicast with a neighbor entry", send_unicast_with_neighbor),

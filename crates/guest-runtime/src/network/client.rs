@@ -52,7 +52,6 @@ pub(super) struct Client {
     attempts: u8,
     nak_delay: u64,
     fallback: Option<LinkLocal>,
-    config: Configuration,
 }
 
 impl Client {
@@ -70,7 +69,6 @@ impl Client {
             attempts: 0,
             nak_delay: 0,
             fallback: None,
-            config: Configuration::default(),
         })
     }
 
@@ -113,6 +111,7 @@ impl Client {
     pub(super) fn receive(
         &mut self,
         rtnl: &mut RouteSocket,
+        configuration: &mut Configuration,
         hostname: &[u8],
         now: u64,
         reporter: &mut Reporter<'_>,
@@ -159,7 +158,7 @@ impl Client {
                     },
                     Message::Nak,
                 ) if reply.server == *server => {
-                    self.reject_lease(rtnl, reply.server, now, reporter)?;
+                    self.reject_lease(rtnl, configuration, reply.server, now, reporter)?;
                     return Ok(true);
                 }
                 _ => continue,
@@ -170,7 +169,7 @@ impl Client {
             let changed = self
                 .lease()
                 .is_none_or(|previous| previous.address != lease.address);
-            self.config
+            configuration
                 .apply(rtnl, self.link.index, &lease, now, |message| {
                     reporter.event(message)
                 })
@@ -201,6 +200,7 @@ impl Client {
     pub(super) fn advance(
         &mut self,
         rtnl: &mut RouteSocket,
+        configuration: &mut Configuration,
         hostname: &[u8],
         now: u64,
         arp_ready: bool,
@@ -210,7 +210,7 @@ impl Client {
         if let State::Leased { lease, phase } = &mut self.state {
             if now >= lease.expires_at {
                 reporter.event(format_args!("host0 DHCPv4 lease expired"));
-                self.lose_lease(rtnl, now)?;
+                self.lose_lease(rtnl, configuration, now)?;
                 changed = true;
             } else if now >= phase.deadline(lease) {
                 // Like networkd, keep XID and secs tied to the original
@@ -231,7 +231,7 @@ impl Client {
             self.fallback = Some(LinkLocal::new(self.link.index, self.id.mac, now)?);
         }
         if let Some(fallback) = &mut self.fallback {
-            fallback.advance(now, arp_ready, self.link.index, rtnl, &mut self.config)?;
+            fallback.advance(now, arp_ready, self.link.index, rtnl, configuration)?;
         }
         Ok(changed)
     }
@@ -262,12 +262,13 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn take_configuration(&mut self) -> Configuration {
-        core::mem::take(&mut self.config)
-    }
-
-    fn lose_lease(&mut self, rtnl: &mut RouteSocket, now: u64) -> Result<(), NetworkError> {
-        self.config
+    fn lose_lease(
+        &mut self,
+        rtnl: &mut RouteSocket,
+        configuration: &mut Configuration,
+        now: u64,
+    ) -> Result<(), NetworkError> {
+        configuration
             .remove_lease(rtnl, self.link.index)
             .at("remove DHCPv4 lease configuration")?;
         self.begin_discovery(now)
@@ -276,12 +277,13 @@ impl Client {
     fn reject_lease(
         &mut self,
         rtnl: &mut RouteSocket,
+        configuration: &mut Configuration,
         server: Ipv4Addr,
         now: u64,
         reporter: &mut Reporter<'_>,
     ) -> Result<(), NetworkError> {
         reporter.event(format_args!("host0 received a DHCPv4 NAK from {server}"));
-        self.lose_lease(rtnl, now)?;
+        self.lose_lease(rtnl, configuration, now)?;
         self.nak_delay = (self.nak_delay * 2).clamp(1_000, MAX_NAK_DELAY_MS);
         self.next = now.saturating_add(self.nak_delay);
         Ok(())

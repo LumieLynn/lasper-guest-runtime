@@ -170,9 +170,21 @@ impl Configuration {
         rtnl: &mut impl ConfigurationNetlink,
         index: i32,
     ) -> Result<(), i32> {
+        // Attempt both cleanups and preserve any lease cleanup error.
         let lease = self.remove_lease(rtnl, index);
         let link_local = self.remove_link_local(rtnl, index);
-        lease.and(link_local)
+        match lease {
+            Err(errno) => Err(errno),
+            Ok(()) => link_local,
+        }
+    }
+
+    pub(super) fn forget(&mut self) {
+        self.address = None;
+        self.owns_address = false;
+        self.address_conflict_reported = false;
+        self.routes.0.fill(None);
+        self.link_local = None;
     }
 }
 

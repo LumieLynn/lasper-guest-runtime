@@ -49,22 +49,33 @@ pub(crate) unsafe fn spawn(
     // linux::exit, so it skips drops for descriptors closed by close_unrelated.
     let pid = unsafe { linux::fork() }?;
     if pid == 0 {
-        let mut reporter = Reporter::new(directory);
-        // Hold the lock until network cleanup completes, even if the broker exits.
-        let result = linux::close_unrelated(&[parent.raw(), directory.raw(), lock.raw()])
-            .at("prune network child descriptors")
-            .and_then(|()| run(options, &parent, directory, &mut reporter));
-        let code = match result {
-            Ok(code) => code,
-            Err(error) => {
-                reporter.error(error);
-                reporter.finish(Phase::Failed);
-                FailureClass::system(error.errno).exit_code()
-            }
-        };
-        linux::exit(code);
+        run_child(options, &parent, directory, lock);
     }
     Ok(pid)
+}
+
+// Keep the network state on the child's stack frames even with LTO.
+#[inline(never)]
+fn run_child(
+    options: BootNetwork,
+    parent: &Descriptor,
+    directory: &Descriptor,
+    lock: &Descriptor,
+) -> ! {
+    let mut reporter = Reporter::new(directory);
+    // Hold the lock until network cleanup completes, even if the broker exits.
+    let result = linux::close_unrelated(&[parent.raw(), directory.raw(), lock.raw()])
+        .at("prune network child descriptors")
+        .and_then(|()| run(options, parent, directory, &mut reporter));
+    let code = match result {
+        Ok(code) => code,
+        Err(error) => {
+            reporter.error(error);
+            reporter.finish(Phase::Failed);
+            FailureClass::system(error.errno).exit_code()
+        }
+    };
+    linux::exit(code);
 }
 
 fn run(
@@ -94,9 +105,12 @@ fn run(
         .and_then(BlockedSignals::finish)
         .at("initialize network signals")?;
     let events = LinkEvents::new().at("subscribe to guest network link changes")?;
+    // Initialize the route ledger once, apart from the replaceable link state.
+    let mut configuration = Configuration::default();
     let mut network = Network {
         rtnl: RouteSocket::new().at("open guest route netlink socket")?,
         info: LeaseInfo::new(directory, namespace.own_uts),
+        configuration: &mut configuration,
         state: LinkState::Waiting {
             phase: Phase::WaitingForHost0,
             retry_at: 0,
@@ -137,6 +151,7 @@ struct PacketReadiness {
 struct Network<'a> {
     rtnl: RouteSocket,
     info: LeaseInfo<'a>,
+    configuration: &'a mut Configuration,
     state: LinkState,
     check_at: u64,
     peer_namespace_missing: bool,
@@ -150,31 +165,11 @@ impl Network<'_> {
         events: &LinkEvents,
         reporter: &mut Reporter<'_>,
     ) -> Result<(), NetworkError> {
-        let mut readable = PacketReadiness::default();
+        // A stop may already be pending when the child first reaches this loop.
+        let mut deadline = 0u64;
+        let mut sockets = [-1; 3];
         loop {
-            let now = linux::boottime_ms().at("read DHCPv4 clock")?;
-            if now >= self.check_at && !self.refresh_link(now, reporter)? {
-                // A replacement client can reuse fd numbers from the old sockets.
-                readable = PacketReadiness::default();
-            }
-            self.advance_client(now, readable, reporter);
-
-            let (progress, deadline, [dhcp, arp, lldp]) = match &self.state {
-                LinkState::Active(active) => (
-                    active.client.progress(),
-                    self.check_at.min(active.deadline()),
-                    active.descriptors(),
-                ),
-                LinkState::Waiting { phase, .. } => {
-                    (Progress::new(*phase, Ipv4ll::Off), self.check_at, [-1; 3])
-                }
-                LinkState::Cleaning { .. } => (
-                    Progress::new(Phase::Retrying, Ipv4ll::Off),
-                    self.check_at,
-                    [-1; 3],
-                ),
-            };
-            reporter.update(progress, now);
+            let [dhcp, arp, lldp] = sockets;
             let mut fds = [
                 PollFd::new(parent.raw()),
                 PollFd::new(signals.raw()),
@@ -186,7 +181,8 @@ impl Network<'_> {
             let remaining =
                 deadline.saturating_sub(linux::boottime_ms().at("read network poll clock")?);
             match linux::poll(&mut fds, Some(remaining)) {
-                Ok(()) | Err(EINTR) => {}
+                Ok(()) => {}
+                Err(EINTR) => continue,
                 Err(errno) => return Err(errno).at("poll guest network"),
             }
             let [parent_event, signal_event, link_event, dhcp, arp, lldp] = fds;
@@ -205,11 +201,35 @@ impl Network<'_> {
                 events.drain().at("read guest link events")?;
                 self.check_at = 0;
             }
-            readable = PacketReadiness {
+            let mut readable = PacketReadiness {
                 dhcp: dhcp.ready(),
                 arp: arp.ready(),
                 lldp: lldp.ready(),
             };
+            let now = linux::boottime_ms().at("read DHCPv4 clock")?;
+            if now >= self.check_at && !self.refresh_link(now, reporter)? {
+                // A replacement client can reuse fd numbers from the old sockets.
+                readable = PacketReadiness::default();
+            }
+            self.advance_client(now, readable, reporter);
+
+            let progress;
+            (progress, deadline, sockets) = match &self.state {
+                LinkState::Active(active) => (
+                    active.client.progress(),
+                    self.check_at.min(active.deadline()),
+                    active.descriptors(),
+                ),
+                LinkState::Waiting { phase, .. } => {
+                    (Progress::new(*phase, Ipv4ll::Off), self.check_at, [-1; 3])
+                }
+                LinkState::Cleaning { .. } => (
+                    Progress::new(Phase::Retrying, Ipv4ll::Off),
+                    self.check_at,
+                    [-1; 3],
+                ),
+            };
+            reporter.update(progress, now);
         }
     }
 
@@ -253,7 +273,7 @@ impl Network<'_> {
             if now < *retry_at {
                 return Ok(false);
             }
-            if !pending.retry(&mut self.rtnl, reporter) {
+            if !pending.retry(&mut self.rtnl, self.configuration, reporter) {
                 *retry_at = self.check_at;
                 return Ok(false);
             }
@@ -299,8 +319,14 @@ impl Network<'_> {
         let LinkState::Active(active) = &mut self.state else {
             return;
         };
-        if let Err(error) = active.advance(&mut self.rtnl, &mut self.info, now, readable, reporter)
-        {
+        if let Err(error) = active.advance(
+            &mut self.rtnl,
+            self.configuration,
+            &mut self.info,
+            now,
+            readable,
+            reporter,
+        ) {
             reporter.error(error);
             self.check_at = now.saturating_add(LINK_CHECK_MS);
             self.stop_active(false, self.check_at, reporter);
@@ -308,8 +334,14 @@ impl Network<'_> {
     }
 
     fn stop_active(&mut self, release: bool, restart_at: u64, reporter: &mut Reporter<'_>) {
-        if let LinkState::Active(active) = &mut self.state {
-            self.state = match active.stop(&mut self.rtnl, &mut self.info, release, reporter) {
+        if let LinkState::Active(active) = &self.state {
+            self.state = match active.stop(
+                &mut self.rtnl,
+                self.configuration,
+                &mut self.info,
+                release,
+                reporter,
+            ) {
                 Some(pending) => LinkState::Cleaning {
                     pending,
                     retry_at: self.check_at,
@@ -326,7 +358,7 @@ impl Network<'_> {
         self.stop_active(release, 0, reporter);
         if let LinkState::Cleaning { pending, .. } = &mut self.state {
             for _ in 0..3 {
-                if pending.retry(&mut self.rtnl, reporter) {
+                if pending.retry(&mut self.rtnl, self.configuration, reporter) {
                     self.info.update(None, reporter);
                     break;
                 }
@@ -374,18 +406,27 @@ impl ActiveLink {
     fn advance(
         &mut self,
         rtnl: &mut RouteSocket,
+        configuration: &mut Configuration,
         info: &mut LeaseInfo<'_>,
         now: u64,
         readable: PacketReadiness,
         reporter: &mut Reporter<'_>,
     ) -> Result<(), NetworkError> {
-        if self
-            .client
-            .advance(rtnl, info.hostname(), now, readable.arp, reporter)?
-        {
+        if self.client.advance(
+            rtnl,
+            configuration,
+            info.hostname(),
+            now,
+            readable.arp,
+            reporter,
+        )? {
             info.update(self.client.lease(), reporter);
         }
-        if readable.dhcp && self.client.receive(rtnl, info.hostname(), now, reporter)? {
+        if readable.dhcp
+            && self
+                .client
+                .receive(rtnl, configuration, info.hostname(), now, reporter)?
+        {
             info.update(self.client.lease(), reporter);
         }
         if let Some(lldp) = &mut self.lldp {
@@ -398,13 +439,13 @@ impl ActiveLink {
     }
 
     fn stop(
-        &mut self,
+        &self,
         rtnl: &mut RouteSocket,
+        configuration: &mut Configuration,
         info: &mut LeaseInfo<'_>,
         release: bool,
         reporter: &mut Reporter<'_>,
     ) -> Option<PendingCleanup> {
-        let mut configuration = self.client.take_configuration();
         let pending = match rtnl.link(self.link.index) {
             Ok(HostLink::Present(link)) if self.link.same_device(link) => {
                 if release && link.carrier && !link.bridged {
@@ -426,7 +467,6 @@ impl ActiveLink {
                         });
                         Some(PendingCleanup {
                             link: self.link,
-                            configuration,
                             unmanaged_reported: false,
                         })
                     }
@@ -438,7 +478,6 @@ impl ActiveLink {
                 ));
                 Some(PendingCleanup {
                     link: self.link,
-                    configuration,
                     unmanaged_reported: true,
                 })
             }
@@ -449,11 +488,13 @@ impl ActiveLink {
                 });
                 Some(PendingCleanup {
                     link: self.link,
-                    configuration,
                     unmanaged_reported: false,
                 })
             }
-            _ => None,
+            Ok(HostLink::Missing | HostLink::Present(_)) => {
+                configuration.forget();
+                None
+            }
         };
         if pending.is_none() {
             info.update(None, reporter);
@@ -466,15 +507,19 @@ impl ActiveLink {
 // changes. A replacement client can then start with an empty resource ledger.
 struct PendingCleanup {
     link: Link,
-    configuration: Configuration,
     unmanaged_reported: bool,
 }
 
 impl PendingCleanup {
-    fn retry(&mut self, rtnl: &mut RouteSocket, reporter: &mut Reporter<'_>) -> bool {
+    fn retry(
+        &mut self,
+        rtnl: &mut RouteSocket,
+        configuration: &mut Configuration,
+        reporter: &mut Reporter<'_>,
+    ) -> bool {
         match rtnl.link(self.link.index) {
             Ok(HostLink::Present(link)) if self.link.same_device(link) => {
-                match self.configuration.clear(rtnl, self.link.index) {
+                match configuration.clear(rtnl, self.link.index) {
                     Ok(()) => true,
                     Err(errno) => {
                         reporter.error(NetworkError {
@@ -485,7 +530,10 @@ impl PendingCleanup {
                     }
                 }
             }
-            Ok(HostLink::Missing | HostLink::Present(_)) => true,
+            Ok(HostLink::Missing | HostLink::Present(_)) => {
+                configuration.forget();
+                true
+            }
             Ok(HostLink::Unmanaged) => {
                 if !self.unmanaged_reported {
                     reporter.event(format_args!(
