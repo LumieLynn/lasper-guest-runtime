@@ -26,6 +26,12 @@ impl ProcessHandle {
         self.pid
     }
 
+    /// Returns the pidfs identity exported as machined's `LeaderPIDFDId`.
+    pub(crate) fn pidfd_inode(&self) -> io::Result<u64> {
+        let path = format!("/proc/self/fd/{}", self.pidfd.as_raw_fd());
+        Ok(std::fs::metadata(path)?.ino())
+    }
+
     pub(crate) fn directory(&self) -> BorrowedFd<'_> {
         self.directory.as_fd()
     }

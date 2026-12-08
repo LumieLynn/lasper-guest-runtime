@@ -15,16 +15,15 @@ pub struct MachineRegistration {
 }
 
 impl MachineRegistration {
-    /// `leader_start_time` is the host procfs observation associated with this
-    /// registration, taken before acquiring `leader_pidfd`. Reading it only
-    /// after pidfd_open would let a replacement process supply both values.
-    /// The source must recheck the runtime registration around this acquisition;
-    /// the constructor checks the supplied process evidence, not that relation.
+    /// Supply the registered PID and pidfd ID from the same lookup, such as
+    /// machined's `Leader` and `LeaderPIDFDId`. Recheck the registration after
+    /// acquiring the pidfd. The constructor verifies both values against the
+    /// pinned process before reading its start time.
     pub fn new(
         name: String,
         unit: String,
         leader_pid: u32,
-        leader_start_time: NonZeroU64,
+        leader_pidfd_id: u64,
         leader_pidfd: OwnedFd,
     ) -> io::Result<Self> {
         if name.is_empty()
@@ -45,11 +44,12 @@ impl MachineRegistration {
                 "leader pidfd does not match the registered leader PID",
             ));
         }
-        if leader.start_time()? != leader_start_time {
+        if leader.pidfd_inode()? != leader_pidfd_id {
             return Err(invalid(
-                "leader pidfd does not match the registered leader start time",
+                "leader pidfd does not match machined's LeaderPIDFDId",
             ));
         }
+        let leader_start_time = leader.start_time()?;
         Ok(Self {
             name,
             unit,

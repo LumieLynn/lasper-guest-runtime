@@ -6,9 +6,7 @@ use lasper_guest_host_transport::{MachineRegistration, MachineTargetSource};
 use std::{
     collections::HashMap,
     io,
-    num::NonZeroU64,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    os::unix::fs::MetadataExt,
+    os::fd::{FromRawFd, OwnedFd},
     path::PathBuf,
 };
 use tokio::time::{timeout, Duration};
@@ -95,11 +93,6 @@ impl HostMachines {
 impl MachineTargetSource for HostMachines {
     async fn registration(&self, machine: &str) -> io::Result<MachineRegistration> {
         let before = self.machine(machine).await?;
-        let start = start_time(&std::fs::read(format!(
-            "{}/{}/stat",
-            paths::PROC_ROOT,
-            before.pid
-        ))?)?;
         // SAFETY: pidfd_open takes only numeric arguments.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, before.pid, 0) };
         if fd < 0 {
@@ -107,15 +100,12 @@ impl MachineTargetSource for HostMachines {
         }
         // SAFETY: pidfd_open returned a new owned descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        // On supported 64-bit Linux, pidfs st_ino is the 64-bit pidfd identity
-        // exported by machined. Metadata on /proc/self/fd follows this pinned FD.
-        let inode = std::fs::metadata(format!("{}/{}", paths::PROC_SELF_FD, fd.as_raw_fd()))?.ino();
-        if inode != before.pidfd_id || self.machine(machine).await? != before {
+        if self.machine(machine).await? != before {
             return Err(other(
-                "machine registration changed or leader pidfd identity mismatched",
+                "machine registration changed during leader pidfd acquisition",
             ));
         }
-        MachineRegistration::new(before.name, before.unit, before.pid, start, fd)
+        MachineRegistration::new(before.name, before.unit, before.pid, before.pidfd_id, fd)
     }
 
     async fn control_group(&self, unit: &str) -> io::Result<PathBuf> {
@@ -170,20 +160,6 @@ fn take(properties: &mut HashMap<String, OwnedValue>, name: &str) -> io::Result<
 }
 fn other(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
-}
-fn start_time(stat: &[u8]) -> io::Result<NonZeroU64> {
-    // comm can contain spaces and ')' characters; the last ')' ends field 2.
-    stat.iter()
-        .rposition(|byte| *byte == b')')
-        .and_then(|end| {
-            stat[end + 1..]
-                .split(u8::is_ascii_whitespace)
-                .filter(|value| !value.is_empty())
-                .nth(19)
-        })
-        .and_then(|value| std::str::from_utf8(value).ok()?.parse().ok())
-        .and_then(NonZeroU64::new)
-        .ok_or_else(|| other("invalid proc stat start time"))
 }
 
 #[cfg(test)]

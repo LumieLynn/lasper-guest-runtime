@@ -73,22 +73,3 @@ async fn control_group_uses_the_hosting_units_type_specific_interface() {
     .await
     .expect("host cgroup D-Bus fixture timed out");
 }
-
-#[test]
-fn proc_stat_comm_may_contain_parentheses_and_spaces() {
-    let fields = format!("S {} 12345 0", "0 ".repeat(18));
-    assert_eq!(
-        start_time(format!("42 (name ) with spaces) {fields}").as_bytes())
-            .unwrap()
-            .get(),
-        12345
-    );
-    let mut non_utf8 = b"42 (\xff) name) ".to_vec();
-    non_utf8.extend_from_slice(fields.as_bytes());
-    assert_eq!(start_time(&non_utf8).unwrap().get(), 12345);
-    assert!(start_time(b"42 (broken)").is_err());
-}
-#[test]
-fn real_proc_start_time_is_nonzero() {
-    assert!(start_time(&std::fs::read("/proc/self/stat").unwrap()).is_ok());
-}

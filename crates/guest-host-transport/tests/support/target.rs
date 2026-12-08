@@ -1,7 +1,7 @@
 use lasper_guest_host_transport::{MachineRegistration, MachineTarget, MachineTargetSource};
 use std::io;
-use std::num::NonZeroU64;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -46,16 +46,6 @@ pub struct FixtureSource {
 
 impl MachineTargetSource for FixtureSource {
     async fn registration(&self, machine: &str) -> io::Result<MachineRegistration> {
-        let bytes = std::fs::read(format!("/proc/{}/stat", self.leader))?;
-        let end = bytes.iter().rposition(|byte| *byte == b')').unwrap();
-        let start = std::str::from_utf8(&bytes[end + 1..])
-            .unwrap()
-            .split_ascii_whitespace()
-            .nth(19)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let observed = NonZeroU64::new(start).unwrap();
         // SAFETY: The fixture leader stays alive during this acquisition.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, self.leader, 0) };
         if fd < 0 {
@@ -63,11 +53,12 @@ impl MachineTargetSource for FixtureSource {
         }
         // SAFETY: pidfd_open returned a new descriptor without another owner.
         let leader = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let pidfd_id = std::fs::metadata(format!("/proc/self/fd/{}", leader.as_raw_fd()))?.ino();
         MachineRegistration::new(
             machine.into(),
             "fixture.scope".into(),
             self.leader,
-            observed,
+            pidfd_id,
             leader,
         )
     }

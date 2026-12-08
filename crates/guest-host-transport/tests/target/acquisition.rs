@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
-use std::num::NonZeroU64;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -54,22 +54,15 @@ fn pidfd(pid: u32) -> OwnedFd {
     unsafe { OwnedFd::from_raw_fd(fd as i32) }
 }
 
-fn start_time(pid: u32) -> NonZeroU64 {
-    let bytes = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
-    let end = bytes.iter().rposition(|byte| *byte == b')').unwrap();
-    let value = std::str::from_utf8(&bytes[end + 1..])
+fn pidfd_id(fd: &OwnedFd) -> u64 {
+    std::fs::metadata(format!("/proc/self/fd/{}", fd.as_raw_fd()))
         .unwrap()
-        .split_ascii_whitespace()
-        .nth(19)
-        .unwrap()
-        .parse()
-        .unwrap();
-    NonZeroU64::new(value).unwrap()
+        .ino()
 }
 
 fn registration_for(pid: u32, name: &str, unit: &str) -> MachineRegistration {
-    let observed = start_time(pid);
-    MachineRegistration::new(name.into(), unit.into(), pid, observed, pidfd(pid)).unwrap()
+    let leader = pidfd(pid);
+    MachineRegistration::new(name.into(), unit.into(), pid, pidfd_id(&leader), leader).unwrap()
 }
 
 fn registration() -> MachineRegistration {
@@ -113,38 +106,41 @@ async fn acquisition_retains_the_sources_process_across_both_queries() {
 }
 
 #[test]
-fn a_pidfd_with_the_same_numeric_pid_must_match_the_registered_start_time() {
-    let pid = std::process::id();
-    let observed = start_time(pid);
-    let different =
-        NonZeroU64::new(observed.get().saturating_sub(1)).unwrap_or(NonZeroU64::new(2).unwrap());
-    let error = rejected(MachineRegistration::new(
-        "guest".into(),
-        "custom.scope".into(),
-        pid,
-        different,
-        pidfd(pid),
-    ));
-    assert!(
-        error.to_string().contains("registered leader start time"),
-        "{error}"
-    );
+fn registration_captures_identity_from_its_pinned_leader() {
+    let first = registration();
+    let second = registration();
+    first.verify_same_instance(&second).unwrap();
 }
 
 #[test]
 fn a_pidfd_for_another_process_cannot_supply_the_registered_leader() {
     let pid = std::process::id();
+    let leader = pidfd(pid);
     let error = rejected(MachineRegistration::new(
         "guest".into(),
         "custom.scope".into(),
         pid + 1,
-        start_time(pid),
-        pidfd(pid),
+        pidfd_id(&leader),
+        leader,
     ));
     assert!(
         error.to_string().contains("registered leader PID"),
         "{error}"
     );
+}
+
+#[test]
+fn pidfd_must_match_machined_leader_pidfd_id() {
+    let pid = std::process::id();
+    let leader = pidfd(pid);
+    let error = rejected(MachineRegistration::new(
+        "guest".into(),
+        "custom.scope".into(),
+        pid,
+        pidfd_id(&leader).wrapping_add(1),
+        leader,
+    ));
+    assert!(error.to_string().contains("LeaderPIDFDId"), "{error}");
 }
 
 #[tokio::test]
@@ -236,12 +232,13 @@ fn invalid_registration_cannot_bypass_the_checked_constructor() {
         ("guest", std::process::id(), "machine.slice"),
         ("guest", std::process::id(), "/custom.scope"),
     ] {
+        let leader = pidfd(std::process::id());
         let error = rejected(MachineRegistration::new(
             name.into(),
             unit.into(),
             pid,
-            start_time(std::process::id()),
-            pidfd(std::process::id()),
+            pidfd_id(&leader),
+            leader,
         ));
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
