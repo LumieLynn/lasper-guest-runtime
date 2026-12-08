@@ -3,6 +3,9 @@ use lasper_guest_protocol::{
     GuestIdentityReply, IdentityChallenge, IdentityChannelError, PayloadCodecError, PreparationId,
     MAX_IDENTITY_MESSAGE_BYTES,
 };
+use lasper_linux_parse::ancillary::{
+    ControlHeader as ParsedControlHeader, Records as ControlRecords,
+};
 
 use crate::linux::uapi::{
     errno::EINTR,
@@ -220,53 +223,54 @@ fn discard_ancillary(
     message: &MessageHeader,
     control: &AncillaryBuffer,
 ) -> Result<(), IdentityTransportError> {
-    let length = message.control_length.min(size_of::<AncillaryBuffer>());
     let header_bytes = cmsg_align(size_of::<ControlMessageHeader>());
-    let mut offset = 0;
-    while length.saturating_sub(offset) >= header_bytes {
-        // offset is inside the returned range and covers a complete header.
-        let header = unsafe {
-            control
-                .0
-                .as_ptr()
-                .cast::<u8>()
-                .add(offset)
-                .cast::<ControlMessageHeader>()
-                .read_unaligned()
-        };
-        let data_bytes = header
-            .length
-            .checked_sub(header_bytes)
-            .ok_or(IdentityTransportError::Truncated)?;
-        let available_bytes = length - offset - header_bytes;
-        let truncated = data_bytes > available_bytes;
-        if header.level == SOL_SOCKET && matches!(header.kind, SCM_RIGHTS | SCM_PIDFD) {
+    // SAFETY: The word array was zeroed before recvmsg and has no padding
+    // between elements. The byte view borrows only that array.
+    let control_bytes = unsafe {
+        core::slice::from_raw_parts(
+            control.0.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(&control.0),
+        )
+    };
+    let records = ControlRecords::new(
+        control_bytes,
+        message.control_length,
+        header_bytes,
+        |bytes| {
+            // SAFETY: The parser supplies one complete native header.
+            let header = unsafe {
+                bytes
+                    .as_ptr()
+                    .cast::<ControlMessageHeader>()
+                    .read_unaligned()
+            };
+            ParsedControlHeader {
+                length: header.length,
+                level: header.level,
+                kind: header.kind,
+            }
+        },
+        |length| Some(cmsg_align(length)),
+    )
+    .map_err(|_| IdentityTransportError::Truncated)?;
+    for record in records {
+        let record = record.map_err(|_| IdentityTransportError::Truncated)?;
+        if record.level == SOL_SOCKET && matches!(record.kind, SCM_RIGHTS | SCM_PIDFD) {
             // Rejected identity packets still own any delivered FD slots,
             // including the complete prefix of a truncated record.
-            for index in 0..data_bytes.min(available_bytes) / size_of::<i32>() {
-                // SAFETY: This complete slot fits both the record and the buffer.
-                let fd = unsafe {
-                    control
-                        .0
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(offset + header_bytes + index * size_of::<i32>())
-                        .cast::<i32>()
-                        .read_unaligned()
-                };
+            for fd in record.fd_slots() {
                 if fd >= 0 {
                     let _ = close(fd);
                 }
             }
         }
-        if truncated {
+        if record.truncated {
             return Err(IdentityTransportError::Truncated);
         }
-        offset += cmsg_align(header.length);
     }
     if message.control_length > size_of::<AncillaryBuffer>() {
         Err(IdentityTransportError::Truncated)
-    } else if length != 0 {
+    } else if message.control_length != 0 {
         Err(IdentityTransportError::UnexpectedAncillary)
     } else {
         Ok(())

@@ -86,12 +86,7 @@ fn scan_children(parent: i32, mut visit: impl FnMut(i32) -> Result<(), i32>) -> 
 }
 
 fn stat_parent(bytes: &[u8]) -> Option<i32> {
-    let end = bytes.iter().rposition(|byte| *byte == b')')?;
-    let mut fields = bytes[end + 1..]
-        .split(|byte| byte.is_ascii_whitespace())
-        .filter(|part| !part.is_empty());
-    fields.next()?;
-    linux::parse_pid(fields.next()?)
+    lasper_linux_parse::proc_stat::parent_pid(bytes)
 }
 
 struct ProcPath {

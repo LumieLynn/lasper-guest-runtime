@@ -4,6 +4,7 @@ members = [
     "crates/guest-protocol",
     "crates/guest-runtime",
     "crates/guest-test-client",
+    "crates/linux-parse",
     "crates/local-accounts",
     "crates/rootfs-path",
 ]

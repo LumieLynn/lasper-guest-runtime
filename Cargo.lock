@@ -310,6 +310,7 @@ version = "0.1.0"
 dependencies = [
  "lasper-guest-protocol",
  "lasper-guest-runtime",
+ "lasper-linux-parse",
  "lasper-rootfs-path",
  "libc",
  "tempfile",
@@ -331,6 +332,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "lasper-guest-protocol",
+ "lasper-linux-parse",
  "lasper-local-accounts",
  "libc",
 ]
@@ -348,6 +350,10 @@ dependencies = [
  "tokio",
  "zbus",
 ]
+
+[[package]]
+name = "lasper-linux-parse"
+version = "0.1.0"
 
 [[package]]
 name = "lasper-local-accounts"

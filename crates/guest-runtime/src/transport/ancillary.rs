@@ -1,6 +1,9 @@
 use core::mem::{size_of, zeroed};
 use core::ptr;
 use lasper_guest_protocol::MAX_CONTROL_DESCRIPTORS;
+use lasper_linux_parse::ancillary::{
+    ControlHeader as ParsedControlHeader, Records as ControlRecords,
+};
 
 use crate::linux::uapi::socket::{
     MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_TRUNC, SCM_PIDFD, SCM_RIGHTS,
@@ -120,49 +123,46 @@ fn parse_descriptors(
     control: &[u8],
 ) -> Result<RawDescriptors, TransportError> {
     let mut descriptors = RawDescriptors::new();
-    let control_bytes = message.control_length.min(control.len());
     let header_bytes = cmsg_align(size_of::<ControlMessageHeader>());
-    let mut offset = 0;
+    let records = ControlRecords::new(
+        control,
+        message.control_length,
+        header_bytes,
+        |bytes| {
+            // SAFETY: The parser supplies one complete native header.
+            let header = unsafe {
+                bytes
+                    .as_ptr()
+                    .cast::<ControlMessageHeader>()
+                    .read_unaligned()
+            };
+            ParsedControlHeader {
+                length: header.length,
+                level: header.level,
+                kind: header.kind,
+            }
+        },
+        |length| Some(cmsg_align(length)),
+    )
+    .map_err(|_| TransportError::Truncated)?;
     let mut rights_seen = false;
     let mut unexpected_control = false;
 
-    while control_bytes.saturating_sub(offset) >= header_bytes {
-        // SAFETY: The complete header fits in control; the byte slice need not be aligned.
-        let header = unsafe {
-            control
-                .as_ptr()
-                .add(offset)
-                .cast::<ControlMessageHeader>()
-                .read_unaligned()
-        };
-        let data_bytes = header
-            .length
-            .checked_sub(header_bytes)
-            .ok_or(TransportError::Truncated)?;
-        let available_bytes = control_bytes - offset - header_bytes;
-        let truncated = data_bytes > available_bytes;
-
-        if header.level == SOL_SOCKET && matches!(header.kind, SCM_RIGHTS | SCM_PIDFD) {
-            if header.kind == SCM_PIDFD || rights_seen {
+    for record in records {
+        let record = record.map_err(|_| TransportError::Truncated)?;
+        if record.level == SOL_SOCKET && matches!(record.kind, SCM_RIGHTS | SCM_PIDFD) {
+            if record.kind == SCM_PIDFD || rights_seen {
                 unexpected_control = true;
             }
             rights_seen = true;
-            if data_bytes == 0 || !data_bytes.is_multiple_of(size_of::<i32>()) {
+            if record.declared_data_length == 0
+                || !record.declared_data_length.is_multiple_of(size_of::<i32>())
+            {
                 unexpected_control = true;
             }
             // Own every complete FD slot that was delivered, even when the
             // record advertises more bytes than the receive buffer contains.
-            let delivered_bytes = data_bytes.min(available_bytes);
-            for index in 0..delivered_bytes / size_of::<i32>() {
-                // SAFETY: This complete slot is bounded by the record and the
-                // returned control length. Payload alignment is not assumed.
-                let fd = unsafe {
-                    control
-                        .as_ptr()
-                        .add(offset + header_bytes + index * size_of::<i32>())
-                        .cast::<i32>()
-                        .read_unaligned()
-                };
+            for fd in record.fd_slots() {
                 if fd >= 0 {
                     descriptors.push(fd);
                 } else {
@@ -173,10 +173,9 @@ fn parse_descriptors(
             unexpected_control = true;
         }
 
-        if truncated {
+        if record.truncated {
             return Err(TransportError::Truncated);
         }
-        offset += cmsg_align(header.length);
     }
 
     if unexpected_control {

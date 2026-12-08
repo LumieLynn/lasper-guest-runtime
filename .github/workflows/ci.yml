@@ -34,6 +34,7 @@ jobs:
           - lasper-guest-host-transport
           - lasper-guest-runtime
           - lasper-guest-test-client
+          - lasper-linux-parse
           - lasper-local-accounts
           - lasper-rootfs-path
     steps:

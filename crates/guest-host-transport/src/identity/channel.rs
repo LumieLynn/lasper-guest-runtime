@@ -2,6 +2,9 @@ use lasper_guest_protocol::{
     GuestIdentityReply, IdentityChannelError, PrepareReadyFrame, PrepareRequest,
     IDENTITY_CHALLENGE_BYTES, MAX_IDENTITY_MESSAGE_BYTES,
 };
+use lasper_linux_parse::ancillary::{
+    ControlHeader as ParsedControlHeader, Records as ControlRecords,
+};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -326,42 +329,50 @@ fn parse_credentials(
     control: &AncillaryBuffer,
     pass_pidfd: bool,
 ) -> io::Result<IdentityPeerCredentials> {
-    let control_bytes: usize = message.msg_controllen as _;
-    let length = control_bytes.min(size_of::<AncillaryBuffer>());
+    let control_length: usize = message.msg_controllen as _;
+    // SAFETY: The word array was zeroed before recvmsg and has no padding
+    // between elements. The byte view borrows only that array.
+    let control_bytes = unsafe {
+        std::slice::from_raw_parts(control.0.as_ptr().cast::<u8>(), size_of_val(&control.0))
+    };
     // CMSG_LEN(0) includes the native ABI padding before the record payload.
     let header_bytes = unsafe { libc::CMSG_LEN(0) as usize };
     let alignment = size_of::<usize>();
-    let mut offset = 0;
+    let records = ControlRecords::new(
+        control_bytes,
+        control_length,
+        header_bytes,
+        |bytes| {
+            // SAFETY: The parser supplies one complete native header.
+            let header = unsafe { bytes.as_ptr().cast::<libc::cmsghdr>().read_unaligned() };
+            ParsedControlHeader {
+                length: header.cmsg_len as _,
+                level: header.cmsg_level,
+                kind: header.cmsg_type,
+            }
+        },
+        |length| {
+            length
+                .checked_add(alignment - 1)
+                .map(|length| length & !(alignment - 1))
+        },
+    )
+    .map_err(|_| invalid_data("malformed identity ancillary header"))?;
     let mut credentials = None;
     let mut pidfd = None;
     let mut pidfd_seen = false;
     let mut unexpected = false;
-    while length.saturating_sub(offset) >= header_bytes {
-        // SAFETY: This complete header lies in the returned control range.
-        let header = unsafe {
-            control
-                .0
-                .as_ptr()
-                .cast::<u8>()
-                .add(offset)
-                .cast::<libc::cmsghdr>()
-                .read_unaligned()
-        };
-        let record_bytes: usize = header.cmsg_len as _;
-        let declared_bytes = record_bytes
-            .checked_sub(header_bytes)
-            .ok_or_else(|| invalid_data("malformed identity ancillary header"))?;
-        let available_bytes = length - offset - header_bytes;
-        let truncated = declared_bytes > available_bytes;
-        let data_bytes = declared_bytes.min(available_bytes);
-        // SAFETY: The complete header fits; payload reads are bounded below.
-        let data = unsafe { control.0.as_ptr().cast::<u8>().add(offset + header_bytes) };
-        if header.cmsg_level == libc::SOL_SOCKET && header.cmsg_type == libc::SCM_CREDENTIALS {
-            if truncated || credentials.is_some() || data_bytes != size_of::<libc::ucred>() {
+    for record in records {
+        let record = record.map_err(|_| invalid_data("malformed identity ancillary header"))?;
+        if record.level == libc::SOL_SOCKET && record.kind == libc::SCM_CREDENTIALS {
+            if record.truncated
+                || credentials.is_some()
+                || record.declared_data_length != size_of::<libc::ucred>()
+            {
                 unexpected = true;
             } else {
                 // SAFETY: SCM_CREDENTIALS has exactly one complete ucred above.
-                let value = unsafe { data.cast::<libc::ucred>().read_unaligned() };
+                let value = unsafe { record.data.as_ptr().cast::<libc::ucred>().read_unaligned() };
                 credentials = Some(IdentityPeerCredentials {
                     pid: value.pid,
                     uid: value.uid,
@@ -369,32 +380,29 @@ fn parse_credentials(
                     pidfd: None,
                 });
             }
-        } else if header.cmsg_level == libc::SOL_SOCKET
-            && matches!(header.cmsg_type, libc::SCM_RIGHTS | SCM_PIDFD)
+        } else if record.level == libc::SOL_SOCKET
+            && matches!(record.kind, libc::SCM_RIGHTS | SCM_PIDFD)
         {
-            let sender_pidfd = header.cmsg_type == SCM_PIDFD;
-            let valid_pidfd = !truncated
+            let sender_pidfd = record.kind == SCM_PIDFD;
+            let valid_pidfd = !record.truncated
                 && sender_pidfd
                 && !pidfd_seen
-                && data_bytes == size_of::<RawFd>()
+                && record.declared_data_length == size_of::<RawFd>()
                 && pass_pidfd;
             pidfd_seen |= sender_pidfd;
             unexpected |= !valid_pidfd;
-            for index in 0..data_bytes / size_of::<RawFd>() {
+            for raw_fd in record.fd_slots() {
                 // SAFETY: SCM_RIGHTS and SCM_PIDFD transfer ownership of
                 // their nonnegative descriptors to the receiver.
-                let fd = unsafe {
-                    data.add(index * size_of::<RawFd>())
-                        .cast::<RawFd>()
-                        .read_unaligned()
-                };
-                if fd < 0 {
+                if raw_fd < 0 {
                     // SCM_PIDFD can contain a negative errno if the kernel
                     // could not obtain a handle for the sender.
                     unexpected = true;
                     continue;
                 }
-                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                // SAFETY: This complete SCM_RIGHTS/SCM_PIDFD slot transferred
+                // ownership of one descriptor to this process.
+                let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
                 if valid_pidfd {
                     pidfd = Some(fd);
                 }
@@ -402,14 +410,13 @@ fn parse_credentials(
         } else {
             unexpected = true;
         }
-        if truncated {
+        if record.truncated {
             return Err(invalid_data(
                 "identity ancillary record exceeded its buffer",
             ));
         }
-        offset += (record_bytes + alignment - 1) & !(alignment - 1);
     }
-    if control_bytes > size_of::<AncillaryBuffer>() {
+    if control_length > size_of::<AncillaryBuffer>() {
         return Err(invalid_data("identity ancillary data exceeded its buffer"));
     }
     if unexpected {

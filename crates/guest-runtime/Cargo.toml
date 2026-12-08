@@ -11,6 +11,7 @@ network-ipv4 = []
 
 [dependencies]
 lasper-guest-protocol = { path = "../guest-protocol" }
+lasper-linux-parse = { path = "../linux-parse" }
 lasper-local-accounts = { path = "../local-accounts" }
 
 [build-dependencies]

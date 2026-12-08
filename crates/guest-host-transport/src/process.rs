@@ -220,21 +220,7 @@ fn invalid_data(message: &'static str) -> io::Error {
 }
 
 fn parse_start_time(stat: &[u8]) -> io::Result<NonZeroU64> {
-    // comm can contain ')' and non-UTF-8 bytes. Numeric fields begin after
-    // its last ')'; starttime is field 22, with state counting as field 3.
-    let end = stat
-        .iter()
-        .rposition(|byte| *byte == b')')
-        .ok_or_else(|| invalid_data("process stat has no command terminator"))?;
-    let fields = std::str::from_utf8(&stat[end + 1..])
-        .map_err(|_| invalid_data("process stat has invalid numeric fields"))?;
-    let value = fields
-        .split_ascii_whitespace()
-        .nth(19)
-        .ok_or_else(|| invalid_data("process stat has no start time"))?
-        .parse::<u64>()
-        .map_err(|_| invalid_data("process stat has an invalid start time"))?;
-    NonZeroU64::new(value).ok_or_else(|| invalid_data("process start time is zero"))
+    lasper_linux_parse::proc_stat::start_time(stat).map_err(|error| invalid_data(error.as_str()))
 }
 
 #[cfg(test)]

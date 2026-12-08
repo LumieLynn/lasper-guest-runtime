@@ -9,6 +9,9 @@ use lasper_guest_protocol::{
     ControlSessionError, CONTROL_FRAME_DESCRIPTOR_ANCHOR_BYTES, CONTROL_FRAME_HEADER_BYTES,
     MAX_CONTROL_DESCRIPTORS,
 };
+use lasper_linux_parse::ancillary::{
+    ControlHeader as ParsedControlHeader, Records as ControlRecords,
+};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -338,50 +341,43 @@ fn collect_descriptors(message: &libc::msghdr, control: &[u8]) -> io::Result<(Ve
     let mut unexpected_control = false;
     let mut rights_seen = false;
     let control_bytes: usize = message.msg_controllen as _;
-    let control_bytes = control_bytes.min(control.len());
     let header_bytes = unsafe { libc::CMSG_LEN(0) } as usize;
-    let mut offset = 0;
+    let records = ControlRecords::new(
+        control,
+        control_bytes,
+        header_bytes,
+        |bytes| {
+            // SAFETY: The parser supplies one complete native header.
+            let header = unsafe { bytes.as_ptr().cast::<libc::cmsghdr>().read_unaligned() };
+            ParsedControlHeader {
+                length: header.cmsg_len as _,
+                level: header.cmsg_level,
+                kind: header.cmsg_type,
+            }
+        },
+        |length| {
+            let data_length = length.checked_sub(header_bytes)?;
+            Some(unsafe { libc::CMSG_SPACE(data_length as _) as usize })
+        },
+    )
+    .map_err(|_| invalid_data("malformed ancillary header"))?;
 
-    while control_bytes.saturating_sub(offset) >= header_bytes {
-        // SAFETY: The complete header fits in control; the byte slice need not be aligned.
-        let header = unsafe {
-            control
-                .as_ptr()
-                .add(offset)
-                .cast::<libc::cmsghdr>()
-                .read_unaligned()
-        };
-        let length: usize = header.cmsg_len as _;
-        let data_bytes = length
-            .checked_sub(header_bytes)
-            .ok_or_else(|| invalid_data("malformed ancillary header"))?;
-        let available_bytes = control_bytes - offset - header_bytes;
-        let truncated = data_bytes > available_bytes;
-
-        if header.cmsg_level == libc::SOL_SOCKET
-            && matches!(header.cmsg_type, libc::SCM_RIGHTS | SCM_PIDFD)
-        {
-            if header.cmsg_type == SCM_PIDFD
+    for record in records {
+        let record = record.map_err(|_| invalid_data("malformed ancillary header"))?;
+        if record.level == libc::SOL_SOCKET && matches!(record.kind, libc::SCM_RIGHTS | SCM_PIDFD) {
+            if record.kind == SCM_PIDFD
                 || rights_seen
-                || data_bytes == 0
-                || !data_bytes.is_multiple_of(size_of::<RawFd>())
+                || record.declared_data_length == 0
+                || !record
+                    .declared_data_length
+                    .is_multiple_of(size_of::<RawFd>())
             {
                 unexpected_control = true;
             }
             rights_seen = true;
             // Own every complete FD slot that was delivered, even when the
             // record advertises more bytes than the receive buffer contains.
-            let delivered_bytes = data_bytes.min(available_bytes);
-            for index in 0..delivered_bytes / size_of::<RawFd>() {
-                // SAFETY: This complete slot is bounded by the record and the
-                // returned control length. Payload alignment is not assumed.
-                let raw_fd = unsafe {
-                    control
-                        .as_ptr()
-                        .add(offset + header_bytes + index * size_of::<RawFd>())
-                        .cast::<RawFd>()
-                        .read_unaligned()
-                };
+            for raw_fd in record.fd_slots() {
                 if raw_fd >= 0 {
                     // SAFETY: Each slot in an FD-bearing receive record
                     // transfers ownership of one installed descriptor.
@@ -394,10 +390,9 @@ fn collect_descriptors(message: &libc::msghdr, control: &[u8]) -> io::Result<(Ve
             unexpected_control = true;
         }
 
-        if truncated {
+        if record.truncated {
             return Err(invalid_data("ancillary record exceeds receive buffer"));
         }
-        offset += unsafe { libc::CMSG_SPACE(data_bytes as _) } as usize;
     }
 
     Ok((descriptors, unexpected_control))
