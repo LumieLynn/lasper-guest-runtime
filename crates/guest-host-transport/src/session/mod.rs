@@ -14,16 +14,20 @@ mod wire;
 pub use error::BrokerSessionError;
 pub(crate) use prepare::EncodedPrepare;
 pub use start::{StartError, StartOutcome};
+pub(crate) use wire::execution_timeout_ms;
 
-use crate::{BrokerConnection, WorkerObservation};
-use lasper_guest_protocol::{PreparationId, PrepareRequest, TerminalSize};
+use crate::{BrokerConnection, StartOptions, WorkerIdentityObservation};
+use lasper_guest_protocol::{PreparationId, PrepareRequest};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{timeout_at, Duration, Instant};
+use tokio::time::{timeout_at, Instant};
 
-/// Host-observed progress. WireSessionState separately validates frame ordering.
+/// Host-side progress from `Prepare` through cleanup. `Prepared` means the guest
+/// is ready and host identity verification has succeeded. WireSessionState
+/// independently validates frame ordering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionPhase {
+    Preparing,
     Prepared,
     /// Start is queued for sending. Cancelling can no longer guarantee that
     /// the worker will not execute.
@@ -71,19 +75,13 @@ pub struct Completion {
     pub error: Option<Arc<BrokerSessionError>>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct StartOptions {
-    pub terminal_size: Option<TerminalSize>,
-    pub execution_timeout: Option<Duration>,
-}
-
 /// Dropping an attached handle requests cleanup and observes it for up to the
 /// configured cleanup-observation period. Dropping a detached handle closes the
 /// host connection while the guest guardian keeps owning the process tree.
 #[must_use]
 pub struct BrokerSession {
     preparation: PreparationId,
-    observation: WorkerObservation,
+    observation: WorkerIdentityObservation,
     io: Option<crate::PreparedIo>,
     commands: mpsc::Sender<Command>,
     state: watch::Receiver<SessionSnapshot>,
@@ -113,7 +111,7 @@ impl Drop for DriverObservation {
 enum Command {
     Recheck {
         deadline: Instant,
-        reply: Reply<WorkerObservation>,
+        reply: Reply<WorkerIdentityObservation>,
     },
     Start {
         deadline: Instant,
@@ -187,7 +185,7 @@ impl BrokerSession {
         if Instant::now() >= deadline {
             return Err(BrokerSessionError::Deadline);
         }
-        let encoded = EncodedPrepare::encode(&connection, request)?;
+        let encoded = EncodedPrepare::encode(&connection, request).map_err(wire::encoding)?;
         Self::prepare_encoded(connection, encoded, deadline, timeouts)
             .await
             .map_err(|(error, _)| error)
@@ -200,7 +198,7 @@ impl BrokerSession {
         timeouts: crate::ClientTimeouts,
     ) -> Result<Self, (BrokerSessionError, SessionSnapshot)> {
         let (state, snapshots) = watch::channel(SessionSnapshot {
-            phase: SessionPhase::Prepared,
+            phase: SessionPhase::Preparing,
             submission: StartSubmission::NotSubmitted,
             report: None,
             error: None,
@@ -258,7 +256,7 @@ impl BrokerSession {
         self.preparation
     }
 
-    pub fn observation(&self) -> &WorkerObservation {
+    pub fn observation(&self) -> &WorkerIdentityObservation {
         &self.observation
     }
 
@@ -284,7 +282,7 @@ impl BrokerSession {
 
     /// A cancelled recheck leaves the caller's previous observation unchanged.
     /// Queueing and identity verification share the operation budget.
-    pub async fn recheck(&mut self) -> Result<&WorkerObservation, BrokerSessionError> {
+    pub async fn recheck(&mut self) -> Result<&WorkerIdentityObservation, BrokerSessionError> {
         self.recheck_until(Instant::now() + self.timeouts.operation)
             .await
     }
@@ -292,7 +290,7 @@ impl BrokerSession {
     pub(crate) async fn recheck_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<&WorkerObservation, BrokerSessionError> {
+    ) -> Result<&WorkerIdentityObservation, BrokerSessionError> {
         let (reply, received) = oneshot::channel();
         self.send(Command::Recheck {
             deadline: deadline.min(Instant::now() + self.timeouts.operation),

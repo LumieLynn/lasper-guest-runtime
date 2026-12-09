@@ -8,12 +8,9 @@ mod terminal;
 
 use anyhow::{bail, Context, Result};
 use lasper_guest_host_transport::{
-    ClientOptions, GuestClient, MachineTarget, Prepared, ProcessSpec, Program, SessionIo,
-    StartOptions, StartOutcome, StartSubmission, Stdio,
-};
-use lasper_guest_protocol::{
-    managed::{ExecutionId, Launch, Request, Tree},
-    FeatureSet, TerminalSize,
+    ClientOptions, DetachedProcessSpec, DetachedStartError, ExecutionId, GuestClient,
+    MachineTarget, Prepared, ProcessSpec, Program, SessionIo, StartOptions, StartOutcome, Stdio,
+    StopOutcome,
 };
 use session::SessionAction;
 use std::{collections::BTreeMap, sync::Arc};
@@ -44,25 +41,28 @@ async fn run_process(target: &args::Target, process: args::Process) -> Result<u8
         stdio,
         execution_timeout,
     } = process;
+    if stdio == args::Stdio::Detached {
+        let args::Program::Argv(argv) = program else {
+            bail!("detached execution requires a command");
+        };
+        return run_detached(target, argv, execution_timeout).await;
+    }
     let terminal_mode = stdio == args::Stdio::Terminal;
-    let detached = stdio == args::Stdio::Detached;
     let mut stop = session::StopSignals::new(terminal_mode)?;
     let terminal = terminal_mode.then(terminal::Terminal::open).transpose()?;
-    let size = terminal
-        .as_ref()
-        .map(terminal::Terminal::size)
-        .transpose()?;
     let options = StartOptions {
-        terminal_size: size,
+        terminal_size: terminal
+            .as_ref()
+            .map(terminal::Terminal::size)
+            .transpose()?,
         execution_timeout,
     };
-    let (client, Prepared { mut session, io }) = tokio::select! {
+    let Prepared { mut session, io } = tokio::select! {
         biased;
         _ = stop.recv() => bail!("guest command cancelled before Start"),
         prepared = async {
-            let client = connect(target, execution_timeout).await?;
-            let prepared = prepare(&client, target, program, stdio, size).await?;
-            Ok::<_, anyhow::Error>((client, prepared))
+            let client = connect(target).await?;
+            prepare(&client, target, program, stdio, &options).await
         } => prepared?,
     };
     // Check for a pending stop before polling Start, even when Prepare just succeeded.
@@ -71,27 +71,14 @@ async fn run_process(target: &args::Target, process: args::Process) -> Result<u8
         _ = stop.recv() => None,
         result = session.start(options, Instant::now() + Duration::from_secs(5)) => Some(result),
     };
-    if detached {
-        let id = session
-            .managed_execution_id()
-            .context("detached execution has no managed ID")?;
-        if start.is_none() && session.snapshot().submission == StartSubmission::NotSubmitted {
-            bail!("guest command cancelled before Start");
-        }
-        if let Some(Err(error)) = start {
-            return Err(error.into());
-        }
-        return confirm_detached(&client, id).await;
-    }
     let accepted = matches!(start, Some(Ok(StartOutcome::Accepted)));
     let drain = async {
         match io {
-            SessionIo::Detached => unreachable!("detached I/O is handled before relay"),
             SessionIo::Terminal(pty) if accepted => {
                 terminal
                     .as_ref()
                     .context("missing host terminal")?
-                    .relay(pty.into_owned_fd())
+                    .relay(pty)
                     .await
             }
             SessionIo::Terminal(mut pty) => {
@@ -140,37 +127,75 @@ async fn run_process(target: &args::Target, process: args::Process) -> Result<u8
     outcome::completion_status(completion)
 }
 
-async fn run_management(target: &args::Target, request: Request) -> Result<u8> {
-    let client = connect(target, None).await?;
-    let response = client
-        .manage(request, Instant::now() + Duration::from_secs(5))
-        .await?;
-    let status = response.statuses.first();
-    if let Request::Inspect(id) | Request::Stop(id) = request {
-        if status.is_none() {
-            bail!("execution {id} was not found");
-        }
+async fn run_detached(
+    target: &args::Target,
+    argv: Vec<String>,
+    execution_timeout: Option<Duration>,
+) -> Result<u8> {
+    let mut stop = session::StopSignals::new(false)?;
+    let (client, preparation) = tokio::select! {
+        biased;
+        _ = stop.recv() => bail!("guest command cancelled before Start"),
+        result = async {
+            let client = connect(target).await?;
+            let preparation = client.prepare_detached(
+                DetachedProcessSpec {
+                    user: target.user.clone(),
+                    argv,
+                    environment: BTreeMap::new(),
+                    execution_timeout,
+                },
+                Instant::now() + Duration::from_secs(5),
+            ).await?;
+            Ok::<_, anyhow::Error>((client, preparation))
+        } => result?,
+    };
+    let id = preparation.id();
+    tokio::select! {
+        biased;
+        _ = stop.recv() => bail!(
+            "startup wait interrupted for execution {id}. Use session inspect with the same machine and socket"
+        ),
+        result = async {
+            let id = match preparation.start(Instant::now() + Duration::from_secs(5)).await {
+                Ok(id) | Err(DetachedStartError::Unconfirmed { id, .. }) => id,
+                Err(error) => return Err(error.into()),
+            };
+            report_detached_launch(&client, id).await
+        } => result,
     }
-    output::managed(
-        &mut std::io::stdout().lock(),
-        request,
-        response.broker,
-        &response.statuses,
-        response.command.as_ref(),
-        response.execution_timeout,
-    )?;
-    if matches!(request, Request::Stop(_))
-        && status.is_some_and(|status| status.tree == Tree::GuardianLost)
-    {
-        bail!("could not stop execution because the guardian was lost");
+}
+
+async fn run_management(target: &args::Target, operation: args::Management) -> Result<u8> {
+    let client = connect(target).await?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    match operation {
+        args::Management::List => {
+            let executions = client.list_executions(deadline).await?;
+            output::execution_list(&mut std::io::stdout().lock(), &executions)?;
+        }
+        args::Management::Inspect { id } => {
+            let inspection = client
+                .inspect_execution(id, deadline)
+                .await?
+                .with_context(|| format!("execution {id} was not found"))?;
+            output::execution_inspection(&mut std::io::stdout().lock(), &inspection)?;
+        }
+        args::Management::Stop { id } => {
+            let result = client
+                .stop_execution(id, deadline)
+                .await?
+                .with_context(|| format!("execution {id} was not found"))?;
+            output::execution_stop(&mut std::io::stdout().lock(), result)?;
+            if result.outcome == StopOutcome::GuardianLost {
+                bail!("could not stop execution because the guardian was lost");
+            }
+        }
     }
     Ok(0)
 }
 
-async fn connect(
-    target_options: &args::Target,
-    execution_timeout: Option<Duration>,
-) -> Result<GuestClient> {
+async fn connect(target_options: &args::Target) -> Result<GuestClient> {
     let source = target::HostMachines::connect()
         .await
         .context("connect to host system bus")?;
@@ -179,15 +204,10 @@ async fn connect(
             .await
             .context("resolve registered machine")?,
     );
-    let mut features = FeatureSet::EMPTY;
-    if execution_timeout.is_some() {
-        features = features.union(FeatureSet::EXECUTION_TIMEOUT);
-    }
     Ok(GuestClient::new(
         target,
         ClientOptions {
             endpoint: target_options.socket.clone(),
-            required_features: features,
             ..ClientOptions::default()
         },
     )?)
@@ -198,7 +218,7 @@ async fn prepare(
     target: &args::Target,
     program: args::Program,
     stdio: args::Stdio,
-    size: Option<TerminalSize>,
+    options: &StartOptions,
 ) -> Result<Prepared> {
     let mut environment = BTreeMap::new();
     if stdio == args::Stdio::Terminal {
@@ -214,50 +234,29 @@ async fn prepare(
             args::Program::LoginShell => Program::LoginShell,
             args::Program::Argv(argv) => Program::Argv(argv),
         },
-        stdio: match (stdio, size) {
+        stdio: match (stdio, options.terminal_size) {
             (args::Stdio::Terminal, Some(size)) => Stdio::Terminal { size },
             (args::Stdio::Piped, None) => Stdio::Piped,
-            (args::Stdio::Detached, None) => Stdio::Detached,
             _ => bail!("execution mode and host terminal do not match"),
         },
         environment,
     };
     Ok(client
-        .prepare(spec, Instant::now() + Duration::from_secs(5))
+        .prepare_with_start_options(spec, options, Instant::now() + Duration::from_secs(5))
         .await?)
 }
 
-async fn confirm_detached(client: &GuestClient, id: ExecutionId) -> Result<u8> {
+async fn report_detached_launch(client: &GuestClient, id: ExecutionId) -> Result<u8> {
+    use std::io::Write;
+
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let response = client
-            .manage(Request::Inspect(id), deadline)
-            .await
-            .with_context(|| format!("could not confirm detached execution {id}"))?;
-        let status = response
-            .statuses
-            .first()
-            .with_context(|| format!("execution {id} was not found"))?;
-        match (status.launch, status.tree) {
-            (Launch::Started, _) => {
-                use std::io::Write;
-                let mut stdout = std::io::stdout().lock();
-                writeln!(stdout, "{id}")?;
-                stdout.flush()?;
-                return Ok(0);
-            }
-            (Launch::Failed(errno), _) => {
-                return Err(outcome::ExecFailure(errno)).with_context(|| format!("execution {id}"));
-            }
-            (Launch::Unknown, _) | (_, Tree::Complete | Tree::GuardianLost) => {
-                bail!(
-                    "could not confirm startup of execution {id} (launch: {}, tree: {})",
-                    output::launch_label(status.launch),
-                    output::tree_label(status.tree)
-                );
-            }
-            _ if Instant::now() >= deadline => bail!("timed out confirming execution {id}"),
-            _ => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    }
+    client
+        .wait_for_detached_launch(id, deadline)
+        .await
+        .with_context(|| format!("execution {id}"))?;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{id}")
+        .and_then(|()| stdout.flush())
+        .with_context(|| format!("failed to write ID for started execution {id}"))?;
+    Ok(0)
 }

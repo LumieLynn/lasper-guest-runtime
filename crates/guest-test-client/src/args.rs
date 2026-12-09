@@ -1,7 +1,7 @@
 use clap::{
     builder::NonEmptyStringValueParser, error::ErrorKind, CommandFactory, Parser, Subcommand,
 };
-use lasper_guest_protocol::MAX_EXECUTION_TIMEOUT_MS;
+use lasper_guest_host_transport::{ExecutionId, StartOptions};
 use std::ffi::OsString;
 use std::time::Duration;
 
@@ -31,15 +31,15 @@ enum Action {
     },
 }
 
-#[derive(Debug, Subcommand)]
-enum Management {
+#[derive(Debug, Eq, PartialEq, Subcommand)]
+pub(super) enum Management {
     /// Show all active executions and recently retained results
     List,
     Inspect {
-        id: lasper_guest_protocol::managed::ExecutionId,
+        id: ExecutionId,
     },
     Stop {
-        id: lasper_guest_protocol::managed::ExecutionId,
+        id: ExecutionId,
     },
 }
 
@@ -67,7 +67,11 @@ struct ExecOptions {
     #[arg(short = 'd', long, conflicts_with = "tty")]
     detach: bool,
     /// Limit execution to this many seconds (default: unlimited)
-    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=MAX_EXECUTION_TIMEOUT_MS / 1000))]
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..=StartOptions::MAX_EXECUTION_TIMEOUT.as_secs())
+    )]
     timeout: Option<u64>,
     /// Absolute guest program path followed by its arguments
     #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM")]
@@ -98,7 +102,7 @@ pub(super) struct Target {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Invocation {
     Process(Process),
-    Management(lasper_guest_protocol::managed::Request),
+    Management(Management),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -169,15 +173,7 @@ impl Args {
                     execution_timeout: None,
                 }),
             ),
-            Action::Session { target, operation } => {
-                use lasper_guest_protocol::managed::Request;
-                let request = match operation {
-                    Management::List => Request::List,
-                    Management::Inspect { id } => Request::Inspect(id),
-                    Management::Stop { id } => Request::Stop(id),
-                };
-                (target, Invocation::Management(request))
-            }
+            Action::Session { target, operation } => (target, Invocation::Management(operation)),
         };
         Ok(Self {
             target: Target {

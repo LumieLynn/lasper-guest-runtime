@@ -14,11 +14,23 @@ pub(super) const BROKER: BrokerId = BrokerId::new([0x81; 16]);
 pub(super) const PREPARATION: PreparationId = PreparationId::new([0x82; 16]);
 
 pub(super) fn protocol() -> NegotiatedProtocol {
+    protocol_with(FeatureSet::EMPTY)
+}
+
+pub(super) fn protocol_with(required: FeatureSet) -> NegotiatedProtocol {
     negotiate_hello(
-        HelloRequest::new(FeatureSet::EMPTY, ControlLimits::CURRENT).unwrap(),
+        HelloRequest::new(required, ControlLimits::CURRENT).unwrap(),
         HelloOffer::local(ControlLimits::CURRENT),
     )
     .unwrap()
+}
+
+fn protocol_for(request: &PrepareRequestFrame<'_>) -> NegotiatedProtocol {
+    if request.request().execution() == ExecutionKind::Detached {
+        protocol_with(FeatureSet::MANAGED_EXECUTION)
+    } else {
+        protocol()
+    }
 }
 
 pub(super) fn request() -> PrepareRequest<'static> {
@@ -219,8 +231,23 @@ pub(super) fn publish_ready(
         .ready_frame(PrepareReady::new(PREPARATION, BROKER, lease).unwrap())
         .unwrap();
     let mut bytes = [0; 4096];
-    let length = protocol().encode_ready(ready, &mut bytes).unwrap();
+    let length = protocol_for(request)
+        .encode_ready(ready, &mut bytes)
+        .unwrap();
     let header = ControlFrameHeader::decode(&bytes[..CONTROL_FRAME_HEADER_BYTES]).unwrap();
+    if request.request().execution() == ExecutionKind::Detached {
+        send_guest_frame(
+            guest,
+            header,
+            &bytes[CONTROL_FRAME_HEADER_BYTES..length],
+            &[
+                worker.identity.take().unwrap().as_raw_fd(),
+                worker.pidfd.as_raw_fd(),
+            ],
+        )
+        .unwrap();
+        return;
+    }
     if request.request().execution() == ExecutionKind::Terminal {
         send_guest_frame(
             guest,
@@ -267,7 +294,7 @@ pub(super) fn command(
 ) -> PreparationControlFrame {
     let mut bytes = [0; 4096];
     let frame = receive_guest_frame(guest, &mut bytes).unwrap();
-    protocol()
+    protocol_for(request)
         .decode_control_request(
             frame.header().request_id(),
             request,
@@ -280,6 +307,15 @@ pub(super) fn command(
 }
 
 pub(super) fn reply(guest: &GuestControlStream, command: PreparationControlFrame, lease: u32) {
+    reply_with_protocol(guest, command, lease, protocol());
+}
+
+pub(super) fn reply_with_protocol(
+    guest: &GuestControlStream,
+    command: PreparationControlFrame,
+    lease: u32,
+    protocol: NegotiatedProtocol,
+) {
     let status = match command.kind() {
         PreparationControlKind::KeepPrepared | PreparationControlKind::Recheck => {
             ControlReplyStatus::Prepared {
@@ -290,7 +326,7 @@ pub(super) fn reply(guest: &GuestControlStream, command: PreparationControlFrame
     };
     let mut bytes = [0; 4096];
     let reply = ControlReplyFrame::new(command, status).unwrap();
-    let (header, length) = protocol().encode_control_reply(&reply, &mut bytes).unwrap();
+    let (header, length) = protocol.encode_control_reply(&reply, &mut bytes).unwrap();
     send_guest_frame(guest, header, &bytes[..length], &[]).unwrap();
 }
 

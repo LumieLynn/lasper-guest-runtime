@@ -1,10 +1,18 @@
-use crate::{PreparedWorker, WorkerObservation};
+use crate::{PreparedWorker, WorkerIdentityObservation};
 use std::future::{pending, Future};
 use std::io;
 use std::pin::Pin;
 
 type Observation<'a> = Pin<
-    Box<dyn Future<Output = (Box<PreparedWorker<'a>>, io::Result<WorkerObservation>)> + Send + 'a>,
+    Box<
+        dyn Future<
+                Output = (
+                    Box<PreparedWorker<'a>>,
+                    io::Result<WorkerIdentityObservation>,
+                ),
+            > + Send
+            + 'a,
+    >,
 >;
 
 pub(super) enum Worker<'a> {
@@ -31,7 +39,7 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    pub async fn advance(&mut self) -> io::Result<WorkerObservation> {
+    pub async fn advance(&mut self) -> io::Result<WorkerIdentityObservation> {
         let Self::Observing(observation) = self else {
             return pending().await;
         };

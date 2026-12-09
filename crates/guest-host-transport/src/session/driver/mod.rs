@@ -19,7 +19,7 @@ use self::operation::Operation;
 use self::worker::Worker;
 use super::{wire, BrokerSessionError, Command, Reply, SessionPhase, SessionSnapshot};
 use crate::stream::ControlIoEvent;
-use crate::{BrokerConnection, WorkerObservation};
+use crate::{BrokerConnection, WorkerIdentityObservation};
 use lasper_guest_protocol::{
     ControlFrameHeader, PreparationControl, PreparationControlKind, PrepareRequestFrame,
 };
@@ -37,7 +37,7 @@ pub(super) async fn run(
     state: watch::Sender<SessionSnapshot>,
     ready: Reply<(
         lasper_guest_protocol::PreparationId,
-        WorkerObservation,
+        WorkerIdentityObservation,
         crate::PreparedIo,
     )>,
     deadline: Instant,
@@ -212,7 +212,10 @@ impl Owner<'_> {
                     self.command(command)?;
                 }
             }
-            let renew = self.phase() == SessionPhase::Prepared && self.control_available();
+            let renew = matches!(
+                self.phase(),
+                SessionPhase::Preparing | SessionPhase::Prepared
+            ) && self.control_available();
             let deadline = self.next_deadline();
             tokio::select! {
                 biased;

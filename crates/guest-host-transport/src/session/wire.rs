@@ -2,24 +2,16 @@ use super::BrokerSessionError;
 use crate::{BrokerConnection, ReceivedControlFrame};
 use lasper_guest_protocol::{
     ControlFrameHeader, MessageKind, PayloadCodecError, PreparationId, PrepareRequestFrame,
-    MAX_EXECUTION_TIMEOUT_MS,
+    SessionPayloadError, StartRequest,
 };
 use std::fmt;
 use tokio::time::{timeout_at, Duration, Instant};
 
-pub(super) fn execution_timeout_ms(duration: Duration) -> Result<u64, BrokerSessionError> {
-    if duration.is_zero() {
-        return Err(BrokerSessionError::InvalidRequest(
-            "execution timeout must be positive".into(),
-        ));
-    }
-    let milliseconds = duration.as_nanos().div_ceil(1_000_000);
-    if milliseconds > u128::from(MAX_EXECUTION_TIMEOUT_MS) {
-        return Err(BrokerSessionError::InvalidRequest(format!(
-            "execution timeout exceeds the protocol limit of {MAX_EXECUTION_TIMEOUT_MS} milliseconds"
-        )));
-    }
-    Ok(milliseconds as u64)
+pub(crate) fn execution_timeout_ms(duration: Duration) -> Result<u64, SessionPayloadError> {
+    let millis = u64::try_from(duration.as_nanos().div_ceil(1_000_000))
+        .map_err(|_| SessionPayloadError::InvalidExecutionTimeout)?;
+    StartRequest::validate_execution_timeout_ms(millis)?;
+    Ok(millis)
 }
 
 pub(super) fn encoding(error: impl fmt::Debug) -> BrokerSessionError {

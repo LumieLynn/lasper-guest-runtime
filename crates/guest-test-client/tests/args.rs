@@ -69,7 +69,7 @@ fn exec_accepts_a_positive_timeout_with_or_without_a_pty() {
 
 #[test]
 fn exec_rejects_invalid_or_excessive_timeouts() {
-    let above_maximum = (MAX_EXECUTION_TIMEOUT_MS / 1000 + 1).to_string();
+    let above_maximum = (StartOptions::MAX_EXECUTION_TIMEOUT.as_secs() + 1).to_string();
     for value in [
         "0",
         "-1",
@@ -96,8 +96,8 @@ fn exec_rejects_invalid_or_excessive_timeouts() {
 }
 
 #[test]
-fn exec_accepts_the_protocols_largest_whole_second_timeout() {
-    let maximum = MAX_EXECUTION_TIMEOUT_MS / 1000;
+fn exec_accepts_the_largest_whole_second_timeout() {
+    let maximum = StartOptions::MAX_EXECUTION_TIMEOUT.as_secs();
     let (_, process) = process(
         parse(&[
             "exec",
@@ -199,9 +199,9 @@ fn detached_commands_and_management_parse_separately() {
     let stop = parse(&["session", "--machine", "demo", "stop", &id]).unwrap();
     assert_eq!(
         stop.invocation,
-        Invocation::Management(lasper_guest_protocol::managed::Request::Stop(
-            id.parse().unwrap()
-        ))
+        Invocation::Management(Management::Stop {
+            id: id.parse().unwrap(),
+        })
     );
     assert!(parse(&["session", "--machine", "demo", "inspect", "invalid"]).is_err());
 }

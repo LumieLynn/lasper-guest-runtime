@@ -118,8 +118,8 @@ impl ProtocolProfile {
     ) -> Result<usize, PrepareFrameError> {
         frame
             .request()
-            .validate_with(self.capacities())
-            .map_err(PrepareFrameError::Payload)?;
+            .validate_fields(self.capacities())
+            .map_err(PrepareFrameError::InvalidRequestField)?;
         #[cfg(test)]
         if self
             .schema(MessageKind::PrepareRequest, Direction::HostToGuest)

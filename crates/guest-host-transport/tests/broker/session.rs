@@ -379,7 +379,6 @@ async fn client_api(
         )
         .await
         .unwrap();
-    assert_eq!(session.managed_execution_id(), None);
     assert!(matches!(
         session
             .start(
@@ -424,70 +423,78 @@ async fn detached_command(
     path: &std::path::Path,
 ) {
     use lasper_guest_host_transport::{
-        ClientOptions, GuestClient, ProcessSpec, Program, SessionIo, StartOptions, Stdio,
+        ClientOptions, DetachedLaunchError, DetachedProcessSpec, ExecutionTimeout, GuestClient,
+        Launch, StopOutcome, Tree,
     };
-    use lasper_guest_protocol::{
-        managed::{ExecutionId, ExecutionTimeout, Launch, Request, Tree},
-        FeatureSet,
-    };
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
     let client = GuestClient::new(
         Arc::clone(target),
         ClientOptions {
             endpoint: path.to_str().unwrap().into(),
-            required_features: FeatureSet::EXECUTION_TIMEOUT,
             ..Default::default()
         },
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
+    let execution_timeout = Duration::from_millis(180_500);
     let prepared = client
-        .prepare(
-            ProcessSpec {
+        .prepare_detached(
+            DetachedProcessSpec {
                 user: "root".into(),
-                program: Program::Argv(vec![
+                argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),
                     "setsid /bin/sleep 60 & exit 7".into(),
-                ]),
-                stdio: Stdio::Detached,
+                ],
                 environment: Default::default(),
+                execution_timeout: Some(execution_timeout),
             },
             deadline,
         )
         .await
         .unwrap();
-    assert!(matches!(prepared.io, SessionIo::Detached));
-    let mut session = prepared.session;
-    let id = session.managed_execution_id().unwrap();
-    assert!(matches!(
-        session
-            .start(
-                StartOptions {
-                    execution_timeout: Some(Duration::from_millis(180_500)),
-                    ..Default::default()
-                },
-                deadline,
-            )
+    let id = prepared.id();
+    {
+        let start = prepared.start(deadline);
+        tokio::pin!(start);
+        // Submit Start without observing its reply. Wait for the broker to see
+        // the configured timeout before dropping the submitting connection.
+        assert!(poll_fn(|context| Poll::Ready(start.as_mut().poll(context)))
             .await
-            .unwrap(),
-        StartOutcome::Accepted
-    ));
-    drop(session);
+            .is_pending());
+        while client
+            .inspect_execution(id, deadline)
+            .await
+            .unwrap()
+            .unwrap()
+            .execution_timeout
+            == ExecutionTimeout::NotStarted
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    client.wait_for_detached_launch(id, deadline).await.unwrap();
 
     loop {
-        let response = client.manage(Request::Inspect(id), deadline).await.unwrap();
-        let status = response.statuses[0];
+        let inspection = client
+            .inspect_execution(id, deadline)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = inspection.summary;
         assert_eq!(
-            response.command.unwrap().as_bytes(),
-            b"/bin/sh\0-c\0setsid /bin/sleep 60 & exit 7"
+            inspection.command.unwrap().arguments,
+            ["/bin/sh", "-c", "setsid /bin/sleep 60 & exit 7"]
         );
         assert_eq!(
-            response.execution_timeout,
-            Some(ExecutionTimeout::AfterMillis(180_500))
+            inspection.execution_timeout,
+            ExecutionTimeout::After(execution_timeout)
         );
         assert_eq!(status.tree, Tree::Active);
         if status.primary == Some(ExitStatus::Exited(7)) {
             assert_eq!(status.launch, Launch::Started);
+            assert_eq!(status.reason, None);
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -498,12 +505,12 @@ async fn detached_command(
     for _ in 0..300 {
         held.push(
             client
-                .prepare(
-                    ProcessSpec {
+                .prepare_detached(
+                    DetachedProcessSpec {
                         user: "root".into(),
-                        program: Program::Argv(vec!["/bin/true".into()]),
-                        stdio: Stdio::Detached,
+                        argv: vec!["/bin/true".into()],
                         environment: Default::default(),
+                        execution_timeout: None,
                     },
                     deadline,
                 )
@@ -512,96 +519,110 @@ async fn detached_command(
         );
     }
     let held_inspection = client
-        .manage(
-            Request::Inspect(held[0].session.managed_execution_id().unwrap()),
-            deadline,
-        )
+        .inspect_execution(held[0].id(), deadline)
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(held_inspection.command.unwrap().as_bytes(), b"/bin/true");
+    assert_eq!(held_inspection.command.unwrap().arguments, ["/bin/true"]);
     assert_eq!(
         held_inspection.execution_timeout,
-        Some(ExecutionTimeout::NotStarted)
+        ExecutionTimeout::NotStarted
     );
-    let active = client.manage(Request::List, deadline).await.unwrap();
-    assert_eq!(active.statuses.len(), held.len() + 1);
-    assert!(active.command.is_none());
-    assert!(active
-        .statuses
-        .iter()
-        .any(|status| status.preparation == id.preparation));
-    let stopped = client.manage(Request::Stop(id), deadline).await.unwrap();
-    assert_eq!(stopped.statuses[0].tree, Tree::Stopping);
+    let active = client.list_executions(deadline).await.unwrap();
+    assert_eq!(active.len(), held.len() + 1);
+    assert!(active.iter().any(|status| status.id == id));
+    let stopped = client.stop_execution(id, deadline).await.unwrap().unwrap();
+    assert_eq!(stopped.outcome, StopOutcome::Stopping);
+    assert_eq!(stopped.reason, None);
     loop {
-        let response = client.manage(Request::Inspect(id), deadline).await.unwrap();
-        let status = response.statuses[0];
+        let inspection = client
+            .inspect_execution(id, deadline)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = inspection.summary;
         assert_eq!(
-            response.command.unwrap().as_bytes(),
-            b"/bin/sh\0-c\0setsid /bin/sleep 60 & exit 7"
+            inspection.command.unwrap().arguments,
+            ["/bin/sh", "-c", "setsid /bin/sleep 60 & exit 7"]
         );
         assert_eq!(status.primary, Some(ExitStatus::Exited(7)));
         if status.tree == Tree::Complete {
+            assert_eq!(status.reason, Some(ExitReason::SupervisorStopped));
             break;
         }
         assert_eq!(status.tree, Tree::Stopping);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let stopped = client.stop_execution(id, deadline).await.unwrap().unwrap();
+    assert_eq!(stopped.outcome, StopOutcome::Complete);
+    assert_eq!(stopped.reason, Some(ExitReason::SupervisorStopped));
 
-    for (program, expected_launch, expected_exit) in [
-        ("/bin/true", Launch::Started, Some(ExitStatus::Exited(0))),
+    for (program, expected_launch, expected_exit, expected_reason) in [
+        (
+            "/bin/true",
+            Launch::Started,
+            Some(ExitStatus::Exited(0)),
+            ExitReason::WorkerExited,
+        ),
         (
             "/nonexistent/lasper-test-command",
             Launch::Failed(libc::ENOENT),
             None,
+            ExitReason::ExecFailed,
         ),
     ] {
-        let mut session = client
-            .prepare(
-                ProcessSpec {
+        let prepared = client
+            .prepare_detached(
+                DetachedProcessSpec {
                     user: "root".into(),
-                    program: Program::Argv(vec![program.into()]),
-                    stdio: Stdio::Detached,
+                    argv: vec![program.into()],
                     environment: Default::default(),
+                    execution_timeout: None,
                 },
                 deadline,
             )
             .await
-            .unwrap()
-            .session;
-        let id = session.managed_execution_id().unwrap();
-        assert!(matches!(
-            session
-                .start(StartOptions::default(), deadline)
-                .await
-                .unwrap(),
-            StartOutcome::Accepted
-        ));
-        drop(session);
+            .unwrap();
+        let id = prepared.id();
+        assert_eq!(prepared.start(deadline).await.unwrap(), id);
         loop {
-            let response = client.manage(Request::List, deadline).await.unwrap();
-            assert_eq!(response.broker, id.broker);
-            if let Some(status) = response.statuses.iter().find(|status| {
-                status.preparation == id.preparation && status.tree == Tree::Complete
-            }) {
+            let executions = client.list_executions(deadline).await.unwrap();
+            assert!(executions
+                .iter()
+                .all(|execution| execution.id.broker == id.broker));
+            if let Some(status) = executions
+                .iter()
+                .find(|status| status.id == id && status.tree == Tree::Complete)
+            {
                 assert_eq!(
-                    response
-                        .statuses
+                    executions
                         .iter()
                         .filter(|status| status.tree == Tree::Active)
                         .count(),
                     held.len(),
                 );
                 assert_eq!(status.launch, expected_launch);
+                assert_eq!(status.reason, Some(expected_reason));
                 if let Some(exit) = expected_exit {
                     assert_eq!(status.primary, Some(exit));
                 }
-                let inspection = client.manage(Request::Inspect(id), deadline).await.unwrap();
-                assert_eq!(inspection.statuses, [*status]);
-                assert_eq!(inspection.command.unwrap().as_bytes(), program.as_bytes());
-                assert_eq!(
-                    inspection.execution_timeout,
-                    Some(ExecutionTimeout::Unbounded)
-                );
+                let inspection = client
+                    .inspect_execution(id, deadline)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(inspection.summary, *status);
+                assert_eq!(inspection.command.unwrap().arguments, [program]);
+                assert_eq!(inspection.execution_timeout, ExecutionTimeout::Unbounded);
+                let confirmed = client.wait_for_detached_launch(id, deadline).await;
+                if let Launch::Failed(expected) = expected_launch {
+                    assert!(matches!(
+                        confirmed,
+                        Err(DetachedLaunchError::ExecFailed(errno)) if errno == expected
+                    ));
+                } else {
+                    confirmed.unwrap();
+                }
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -609,39 +630,31 @@ async fn detached_command(
     }
 
     for _ in 0..16 {
-        let mut session = client
-            .prepare(
-                ProcessSpec {
+        let prepared = client
+            .prepare_detached(
+                DetachedProcessSpec {
                     user: "root".into(),
-                    program: Program::Argv(vec![
+                    argv: vec![
                         "/bin/sh".into(),
                         "-c".into(),
                         "sleep 60 & kill -TERM $$".into(),
-                    ]),
-                    stdio: Stdio::Detached,
+                    ],
                     environment: Default::default(),
+                    execution_timeout: None,
                 },
                 deadline,
             )
             .await
-            .unwrap()
-            .session;
-        let signaled_id = session.managed_execution_id().unwrap();
-        assert!(matches!(
-            session
-                .start(StartOptions::default(), deadline)
-                .await
-                .unwrap(),
-            StartOutcome::Accepted
-        ));
-        drop(session);
+            .unwrap();
+        let signaled_id = prepared.start(deadline).await.unwrap();
 
         loop {
-            let response = client
-                .manage(Request::Inspect(signaled_id), deadline)
+            let inspection = client
+                .inspect_execution(signaled_id, deadline)
                 .await
+                .unwrap()
                 .unwrap();
-            let status = response.statuses[0];
+            let status = inspection.summary;
             if status.primary == Some(ExitStatus::Signaled(libc::SIGTERM as u8)) {
                 assert_eq!(status.launch, Launch::Started);
                 assert_eq!(status.tree, Tree::Active);
@@ -651,18 +664,22 @@ async fn detached_command(
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        client
-            .manage(Request::Stop(signaled_id), deadline)
+        let stopped = client
+            .stop_execution(signaled_id, deadline)
             .await
+            .unwrap()
             .unwrap();
+        assert_eq!(stopped.outcome, StopOutcome::Stopping);
         loop {
-            let response = client
-                .manage(Request::Inspect(signaled_id), deadline)
+            let inspection = client
+                .inspect_execution(signaled_id, deadline)
                 .await
+                .unwrap()
                 .unwrap();
-            let status = response.statuses[0];
+            let status = inspection.summary;
             if status.tree == Tree::Complete {
                 assert_eq!(status.launch, Launch::Started);
+                assert_eq!(status.reason, Some(ExitReason::SupervisorStopped));
                 assert_eq!(
                     status.primary,
                     Some(ExitStatus::Signaled(libc::SIGTERM as u8))
@@ -676,27 +693,31 @@ async fn detached_command(
 
     drop(held);
     let retained = loop {
-        let response = client.manage(Request::List, deadline).await.unwrap();
-        if response.statuses.len() == 64 {
-            let status = response
-                .statuses
+        let executions = client.list_executions(deadline).await.unwrap();
+        if executions.len() == 64 {
+            break executions
                 .iter()
                 .find(|status| status.launch == Launch::Preparing)
-                .expect("a retained preparation from the batch");
-            break ExecutionId {
-                broker: response.broker,
-                preparation: status.preparation,
-            };
+                .expect("a retained preparation from the batch")
+                .id;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     let inspection = client
-        .manage(Request::Inspect(retained), deadline)
+        .inspect_execution(retained, deadline)
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(inspection.command.unwrap().as_bytes(), b"/bin/true");
-    assert_eq!(
-        inspection.execution_timeout,
-        Some(ExecutionTimeout::NotStarted)
-    );
+    assert_eq!(inspection.command.unwrap().arguments, ["/bin/true"]);
+    assert_eq!(inspection.execution_timeout, ExecutionTimeout::NotStarted);
+    assert!(client
+        .inspect_execution(id, deadline)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(client.stop_execution(id, deadline).await.unwrap().is_none());
+    assert!(matches!(
+        client.wait_for_detached_launch(id, deadline).await,
+        Err(DetachedLaunchError::RecordMissing)
+    ));
 }

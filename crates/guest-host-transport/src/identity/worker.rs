@@ -55,7 +55,7 @@ impl<'payload> IdentityWorker<'payload> {
 
     /// The caller owns the deadline. Cancellation invalidates the channel,
     /// including cancellation between receiving a reply and verifying procfs.
-    pub async fn observe(&mut self) -> io::Result<WorkerObservation> {
+    pub async fn observe(&mut self) -> io::Result<WorkerIdentityObservation> {
         if !self.channel.can_continue() {
             return Err(invalid_data("identity worker cannot be reused"));
         }
@@ -90,13 +90,13 @@ impl<'payload> IdentityWorker<'payload> {
 /// matches the request, but its relationship to these IDs relies on the guest
 /// helper resolving and switching to that account correctly.
 #[derive(Debug)]
-pub struct WorkerObservation {
+pub struct WorkerIdentityObservation {
     reply: GuestIdentityReply,
     host_uid: u32,
     host_gid: u32,
 }
 
-impl WorkerObservation {
+impl WorkerIdentityObservation {
     pub fn reply(&self) -> &GuestIdentityReply {
         &self.reply
     }
@@ -112,11 +112,11 @@ async fn observe_worker(
     channel: &mut UnixIdentityChannel,
     request: &PrepareRequest<'_>,
     process: &WorkerProcess,
-) -> io::Result<WorkerObservation> {
+) -> io::Result<WorkerIdentityObservation> {
     process.recheck()?;
     let (reply, credentials) = channel.observe(fresh_nonce()?, request).await?;
     process.verify_identity(&credentials, reply.guest_uid(), reply.guest_gid())?;
-    Ok(WorkerObservation {
+    Ok(WorkerIdentityObservation {
         reply,
         host_uid: credentials.uid(),
         host_gid: credentials.gid(),

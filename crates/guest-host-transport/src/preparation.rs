@@ -1,6 +1,6 @@
 use crate::{
-    IdentityWorker, MachineTarget, ReceivedControlFrame, UnixIdentityChannel, WorkerObservation,
-    WorkerProcess, WorkerReadiness,
+    IdentityWorker, MachineTarget, ReceivedControlFrame, UnixIdentityChannel,
+    WorkerIdentityObservation, WorkerProcess, WorkerReadiness,
 };
 use lasper_guest_protocol::{PrepareReadyFrame, PrepareRequestFrame};
 use std::io;
@@ -114,7 +114,7 @@ impl<'payload> PreparedWorker<'payload> {
     /// Checks the identity reply against the pinned target and assigned worker.
     /// While this owner retains the PTY, it also checks terminal ownership.
     /// The caller supplies the deadline; cancellation invalidates preparation.
-    pub async fn observe(&mut self) -> io::Result<WorkerObservation> {
+    pub async fn observe(&mut self) -> io::Result<WorkerIdentityObservation> {
         let result = async {
             self.verify_resources()?;
             let observation = self.identity.observe().await?;

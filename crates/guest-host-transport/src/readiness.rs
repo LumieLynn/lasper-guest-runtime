@@ -1,8 +1,9 @@
 use crate::process::ProcessHandle;
 use crate::UnixControlStream;
 use lasper_guest_protocol::{
-    BrokerId, ControlLimits, EnforcedControlLimits, FeatureSet, HelloRequest, PayloadCodecError,
-    PrepareReady, PrepareRequest, PrepareRequestFrame,
+    BrokerId, ControlLimitError, ControlLimits, EnforcedControlLimits, ExecutionKind, FeatureSet,
+    HelloRequest, PayloadCodecError, PrepareFrameError, PrepareReady, PrepareRequest,
+    PrepareRequestFrame,
 };
 use std::fmt;
 use std::io;
@@ -96,20 +97,33 @@ impl WorkerReadiness {
         self.broker
     }
 
-    pub fn prepare<'a>(
+    pub(crate) fn descriptor_limit_exceeded(&self, execution: ExecutionKind) -> Option<(u16, u16)> {
+        let required = PrepareReady::descriptor_count_for(execution);
+        let available = self.limits().get().max_descriptors();
+        (required > available).then_some((required, available))
+    }
+
+    pub fn validate_ready_descriptors(
+        &self,
+        execution: ExecutionKind,
+    ) -> Result<(), PrepareFrameError> {
+        if let Some((required, available)) = self.descriptor_limit_exceeded(execution) {
+            return Err(PrepareFrameError::Limit(
+                ControlLimitError::TooManyDescriptors {
+                    declared: required,
+                    maximum: available,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn request_frame<'a>(
         &self,
         request_id: u64,
         request: PrepareRequest<'a>,
-    ) -> Result<PrepareRequestFrame<'a>, WorkerReadinessError> {
-        let required = PrepareReady::descriptor_count_for(request.execution());
-        let available = self.limits().get().max_descriptors();
-        if available < required {
-            return Err(WorkerReadinessError::DescriptorLimit {
-                required,
-                available,
-            });
-        }
-        Ok(PrepareRequestFrame::new(request_id, self.broker, request))
+    ) -> PrepareRequestFrame<'a> {
+        PrepareRequestFrame::new(request_id, self.broker, request)
     }
 }
 
@@ -120,7 +134,6 @@ pub enum WorkerReadinessError {
     InvalidRequest(PayloadCodecError),
     HelloUnavailable,
     MismatchedHello,
-    DescriptorLimit { required: u16, available: u16 },
     FrameLimit { required: u32, available: u32 },
 }
 
@@ -132,7 +145,6 @@ impl fmt::Display for WorkerReadinessError {
             Self::InvalidRequest(error) => write!(formatter, "invalid local Hello request: {error:?}"),
             Self::HelloUnavailable => formatter.write_str("worker readiness requires a usable control stream with a completed Hello"),
             Self::MismatchedHello => formatter.write_str("completed Hello does not match this worker request"),
-            Self::DescriptorLimit { required, available } => write!(formatter, "helper preparation requires {required} descriptors, negotiated limit is {available}"),
             Self::FrameLimit { required, available } => write!(formatter, "helper session needs at least {required} control-frame bytes; available {available}"),
         }
     }

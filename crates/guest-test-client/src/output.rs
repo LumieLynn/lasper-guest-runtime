@@ -1,85 +1,116 @@
 use std::{future::Future, io};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use lasper_guest_protocol::{
-    managed::{CommandPreview, ExecutionId, ExecutionTimeout, Launch, Request, Status, Tree},
-    BrokerId, ExitStatus,
+use lasper_guest_host_transport::{
+    CommandPreview, ExecutionInspection, ExecutionSummary, ExecutionTimeout, ExitReason,
+    ExitStatus, Launch, StopOutcome, StopResult, Tree,
 };
 
 const INSPECT_LABEL_WIDTH: usize = "Execution timeout".len();
 
-pub fn managed(
+pub fn execution_list(
     output: &mut impl io::Write,
-    request: Request,
-    broker: BrokerId,
-    statuses: &[Status],
-    command: Option<&CommandPreview>,
-    execution_timeout: Option<ExecutionTimeout>,
+    executions: &[ExecutionSummary],
 ) -> io::Result<()> {
-    if request == Request::List {
-        write_execution_list(output, broker, statuses)?;
-    } else if let Some(status) = statuses.first() {
-        let id = ExecutionId {
-            broker,
-            preparation: status.preparation,
-        };
-        writeln!(output, "Execution {id}")?;
-        match request {
-            Request::Inspect(_) => {
-                if let Some(command) = command.filter(|command| !command.is_empty()) {
-                    write_command(output, command)?;
-                }
-                if let Some(timeout) = execution_timeout {
-                    write_execution_timeout(output, timeout)?;
-                }
-            }
-            Request::Stop(_) if status.tree == Tree::Stopping => {
-                write_field_label(output, "Stop request")?;
-                writeln!(output, "Queued")?;
-            }
-            _ => {}
-        }
-        write_field_label(output, "Launch")?;
-        write!(output, "{}", launch_label(status.launch))?;
-        if let Launch::Failed(errno) = status.launch {
-            write!(output, " ({})", io::Error::from_raw_os_error(errno))?;
-        }
-        writeln!(output)?;
-        write_field_label(output, "Process tree")?;
-        writeln!(output, "{}", tree_label(status.tree))?;
-        write_field_label(output, "Primary process")?;
-        write_primary(output, status.primary)?;
-    }
-    output.flush()
-}
-
-fn write_execution_list(
-    output: &mut impl io::Write,
-    broker: BrokerId,
-    statuses: &[Status],
-) -> io::Result<()> {
-    if statuses.is_empty() {
-        return writeln!(output, "No executions.");
+    if executions.is_empty() {
+        writeln!(output, "No executions.")?;
+        return output.flush();
     }
     writeln!(
         output,
         "{:<64}  {:<10}  {:<13}  PRIMARY PROCESS",
         "EXECUTION ID", "LAUNCH", "PROCESS TREE"
     )?;
-    for status in statuses {
-        let id = ExecutionId {
-            broker,
-            preparation: status.preparation,
-        };
+    for execution in executions {
         write!(
             output,
-            "{id}  {:<10}  {:<13}  ",
-            launch_label(status.launch),
-            tree_label(status.tree),
+            "{}  {:<10}  {:<13}  ",
+            execution.id,
+            launch_label(execution.launch),
+            tree_label(execution.tree),
         )?;
-        write_primary(output, status.primary)?;
+        write_primary(output, execution.primary)?;
     }
-    Ok(())
+    output.flush()
+}
+
+pub fn execution_inspection(
+    output: &mut impl io::Write,
+    inspection: &ExecutionInspection,
+) -> io::Result<()> {
+    let summary = inspection.summary;
+    writeln!(output, "Execution {}", summary.id)?;
+    if let Some(command) = &inspection.command {
+        write_command(output, command)?;
+    }
+    write_execution_timeout(output, inspection.execution_timeout)?;
+    write_status(
+        output,
+        summary.launch,
+        summary.tree,
+        summary.primary,
+        summary.reason,
+    )?;
+    output.flush()
+}
+
+pub fn execution_stop(output: &mut impl io::Write, result: StopResult) -> io::Result<()> {
+    writeln!(output, "Execution {}", result.id)?;
+    let tree = match result.outcome {
+        StopOutcome::Stopping => {
+            write_field_label(output, "Stop request")?;
+            writeln!(output, "Queued")?;
+            Tree::Stopping
+        }
+        StopOutcome::Complete => Tree::Complete,
+        StopOutcome::GuardianLost => Tree::GuardianLost,
+    };
+    write_status(output, result.launch, tree, result.primary, result.reason)?;
+    output.flush()
+}
+
+fn write_status(
+    output: &mut impl io::Write,
+    launch: Launch,
+    tree: Tree,
+    primary: Option<ExitStatus>,
+    reason: Option<ExitReason>,
+) -> io::Result<()> {
+    write_field_label(output, "Launch")?;
+    write!(output, "{}", launch_label(launch))?;
+    if let Launch::Failed(errno) = launch {
+        write!(output, " ({})", io::Error::from_raw_os_error(errno))?;
+    }
+    writeln!(output)?;
+    write_field_label(output, "Process tree")?;
+    writeln!(output, "{}", tree_label(tree))?;
+    write_field_label(output, "Primary process")?;
+    write_primary(output, primary)?;
+    write_field_label(output, "Exit reason")?;
+    match reason {
+        Some(reason) => writeln!(output, "{}", exit_reason_label(reason)),
+        None => writeln!(output, "Not recorded"),
+    }
+}
+
+fn exit_reason_label(reason: ExitReason) -> &'static str {
+    match reason {
+        ExitReason::PreparationExpired => "Preparation expired",
+        ExitReason::WorkerPreparationFailed => "Worker preparation failed",
+        ExitReason::WorkerObservationFailed => "Worker observation failed",
+        ExitReason::ClockFailed => "Clock failed",
+        ExitReason::ReadyDeliveryFailed => "Ready delivery failed",
+        ExitReason::Cancelled => "Cancelled",
+        ExitReason::LeaseExpired => "Preparation lease expired",
+        ExitReason::ClientClosed => "Client closed",
+        ExitReason::BrokerExited => "Broker exited",
+        ExitReason::WorkerExitedBeforeStart => "Worker exited before Start",
+        ExitReason::WorkerExited => "Worker exited",
+        ExitReason::ExecFailed => "Exec failed",
+        ExitReason::StartOutcomeUnknown => "Start outcome unknown",
+        ExitReason::SupervisorStopped => "Supervisor stopped",
+        ExitReason::ExecutionTimedOut => "Execution timed out",
+    }
 }
 
 fn write_field_label(output: &mut impl io::Write, label: &str) -> io::Result<()> {
@@ -94,37 +125,35 @@ fn write_execution_timeout(
     match timeout {
         ExecutionTimeout::NotStarted => writeln!(output, "Not started"),
         ExecutionTimeout::Unbounded => writeln!(output, "None"),
-        ExecutionTimeout::AfterMillis(milliseconds) if milliseconds % 1_000 == 0 => {
-            writeln!(output, "{}s", milliseconds / 1_000)
+        ExecutionTimeout::After(duration) => {
+            let seconds = duration.as_secs();
+            let milliseconds = duration.subsec_millis();
+            if milliseconds == 0 {
+                writeln!(output, "{seconds}s")
+            } else {
+                writeln!(output, "{seconds}.{milliseconds:03}s")
+            }
         }
-        ExecutionTimeout::AfterMillis(milliseconds) => writeln!(
-            output,
-            "{}.{:03}s",
-            milliseconds / 1_000,
-            milliseconds % 1_000
-        ),
     }
 }
 
 fn write_command(output: &mut impl io::Write, command: &CommandPreview) -> io::Result<()> {
     write_field_label(output, "Command")?;
     write!(output, "[")?;
-    for (index, argument) in command.as_bytes().split(|byte| *byte == 0).enumerate() {
+    for (index, argument) in command.arguments.iter().enumerate() {
         if index != 0 {
             output.write_all(b", ")?;
         }
-        let argument = std::str::from_utf8(argument)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         write!(output, "{argument:?}")?;
     }
     write!(output, "]")?;
-    if command.is_truncated() {
+    if command.truncated {
         write!(output, " (truncated)")?;
     }
     writeln!(output)
 }
 
-pub fn launch_label(launch: Launch) -> &'static str {
+fn launch_label(launch: Launch) -> &'static str {
     match launch {
         Launch::Preparing => "Preparing",
         Launch::Starting => "Starting",
@@ -134,7 +163,7 @@ pub fn launch_label(launch: Launch) -> &'static str {
     }
 }
 
-pub fn tree_label(tree: Tree) -> &'static str {
+fn tree_label(tree: Tree) -> &'static str {
     match tree {
         Tree::Active => "Active",
         Tree::Stopping => "Stopping",

@@ -1,6 +1,6 @@
-//! Connection settings and host observation budgets.
+//! Connection settings, host observation budgets, and worker start options.
 
-use lasper_guest_protocol::{ControlLimits, FeatureSet};
+use lasper_guest_protocol::{ControlLimits, FeatureSet, TerminalSize, MAX_EXECUTION_TIMEOUT_MS};
 use std::time::Duration;
 
 pub const DEFAULT_ENDPOINT: &str = "/var/opt/lasper/guest-exec.sock";
@@ -30,9 +30,9 @@ impl Default for ClientTimeouts {
 pub struct ClientOptions {
     pub endpoint: String,
     pub control_limits: ControlLimits,
-    /// Declare capabilities needed by later Start calls here, before Hello.
-    /// A possible execution timeout requires EXECUTION_TIMEOUT even if its
-    /// duration will only be chosen at Start.
+    /// Additional features required in Hello on each execution connection.
+    /// To declare execution options for one worker, use
+    /// [`super::GuestClient::prepare_with_start_options`].
     pub required_features: FeatureSet,
     pub timeouts: ClientTimeouts,
 }
@@ -46,4 +46,17 @@ impl Default for ClientOptions {
             timeouts: ClientTimeouts::default(),
         }
     }
+}
+
+/// Options sent with the one-shot Start operation.
+#[derive(Clone, Debug, Default)]
+pub struct StartOptions {
+    pub terminal_size: Option<TerminalSize>,
+    pub execution_timeout: Option<Duration>,
+}
+
+impl StartOptions {
+    /// Maximum execution timeout supported by this build. The negotiated
+    /// protocol profile may impose a lower limit.
+    pub const MAX_EXECUTION_TIMEOUT: Duration = Duration::from_millis(MAX_EXECUTION_TIMEOUT_MS);
 }

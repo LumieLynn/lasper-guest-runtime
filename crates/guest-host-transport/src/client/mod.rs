@@ -1,29 +1,33 @@
 //! Owned requests and the public entry point for guest execution.
 //!
-//! Prepare hands its connection to a background driver. The returned Session
-//! controls that driver; SessionIo owns the data descriptors independently.
+//! An attached [`Session`] owns execution control while [`SessionIo`] owns the
+//! data descriptors. After Start, a detached command can outlive its connection
+//! and remains manageable by [`crate::ExecutionId`].
 
+mod detached;
 mod error;
+mod management;
 mod options;
 mod request;
 mod session;
 mod shell;
 
+pub use detached::{DetachedLaunchError, DetachedPreparation, DetachedStartError};
 pub use error::{PrepareCapacityError, PrepareError, RequestError};
-pub use options::{ClientOptions, ClientTimeouts, DEFAULT_ENDPOINT};
-pub use request::{ProcessSpec, Program, Stdio};
+pub use management::{
+    CommandPreview, ExecutionInspection, ExecutionSummary, ExecutionTimeout, StopOutcome,
+    StopResult,
+};
+pub use options::{ClientOptions, ClientTimeouts, StartOptions, DEFAULT_ENDPOINT};
+pub use request::{DetachedProcessSpec, ProcessSpec, Program, Stdio};
 pub use session::Session;
 pub use shell::{open_shell, ShellOpenError};
 
 use crate::{
     BrokerConnectError, BrokerConnection, BrokerSession, MachineTarget, NegotiatedHello, SessionIo,
 };
-use error::invalid;
-use lasper_guest_protocol::{
-    managed::{CommandPreview, ExecutionTimeout},
-    BrokerId, ControlLimits, PrepareReady,
-};
-use std::sync::Arc;
+use lasper_guest_protocol::{ControlLimits, FeatureSet, PrepareRequest, StartRequest};
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 
 #[derive(Clone)]
@@ -36,21 +40,6 @@ pub struct GuestClient {
 pub struct RuntimeInfo {
     pub hello: NegotiatedHello,
 }
-
-/// Result of one managed-execution request. List returns a status snapshot,
-/// while Inspect and Stop return at most one status. The command preview and
-/// timeout are present only when Inspect finds an execution.
-#[derive(Debug)]
-pub struct ManagedResponse {
-    pub broker: BrokerId,
-    pub statuses: Vec<lasper_guest_protocol::managed::Status>,
-    /// Preview accompanying an `Inspect` response that matched an execution.
-    pub command: Option<CommandPreview>,
-    /// Timeout state accompanying an `Inspect` response that matched an execution.
-    pub execution_timeout: Option<ExecutionTimeout>,
-}
-
-pub use crate::session::StartOptions;
 
 /// Execution is prepared but not submitted. Read or drain `io` independently
 /// once Start returns; terminal input must wait for Start acceptance.
@@ -65,7 +54,7 @@ impl GuestClient {
             || options.endpoint.chars().any(char::is_control)
             || options.endpoint.split('/').any(|s| matches!(s, "." | ".."))
         {
-            return Err(invalid(
+            return Err(RequestError::invalid(
                 "endpoint",
                 "expected an absolute path without control characters or dot components",
             ));
@@ -74,11 +63,14 @@ impl GuestClient {
             options.control_limits.max_control_frame_bytes(),
             options.control_limits.max_descriptors(),
         )
-        .map_err(|e| invalid("control_limits", e))?;
+        .map_err(|error| RequestError::invalid("control_limits", error))?;
         let supported =
             lasper_guest_protocol::HelloOffer::local(options.control_limits).supported_features;
         if !supported.contains(options.required_features) {
-            return Err(invalid("required_features", "unsupported feature bits"));
+            return Err(RequestError::invalid(
+                "required_features",
+                "unsupported feature bits",
+            ));
         }
         for duration in [
             options.timeouts.connect_hello,
@@ -90,7 +82,7 @@ impl GuestClient {
                 || duration.as_millis() > u128::from(u64::MAX)
                 || Instant::now().checked_add(duration).is_none()
             {
-                return Err(invalid(
+                return Err(RequestError::invalid(
                     "timeouts",
                     "expected positive representable durations",
                 ));
@@ -106,7 +98,7 @@ impl GuestClient {
     async fn connect(
         &self,
         deadline: Instant,
-        required: lasper_guest_protocol::FeatureSet,
+        required: FeatureSet,
     ) -> Result<BrokerConnection, BrokerConnectError> {
         BrokerConnection::connect_with_features(
             Arc::clone(&self.target),
@@ -118,86 +110,88 @@ impl GuestClient {
         .await
     }
 
-    /// Lists, inspects, or stops managed executions in the selected guest.
-    pub async fn manage(
-        &self,
-        request: lasper_guest_protocol::managed::Request,
-        deadline: Instant,
-    ) -> std::io::Result<ManagedResponse> {
-        crate::connection::manage(&self.target, &self.options.endpoint, request, deadline).await
-    }
-
     /// Exchanges Hello on a fresh connection without creating a worker.
     pub async fn probe(&self, deadline: Instant) -> Result<RuntimeInfo, BrokerConnectError> {
-        let connection = self
-            .connect(deadline, lasper_guest_protocol::FeatureSet::EMPTY)
-            .await?;
+        let connection = self.connect(deadline, FeatureSet::EMPTY).await?;
         Ok(RuntimeInfo {
             hello: connection.hello(),
         })
     }
 
-    /// Validates capacities after Hello and before sending Prepare. Returning
-    /// Ready also requires worker identity verification. Cancellation drops the
-    /// connection or its driver handle and does not wait for guest cleanup.
+    /// Prepares an attached execution. Validates request capacities after Hello
+    /// and verifies worker identity before returning. Cancellation releases the
+    /// connection or its driver handle without waiting for guest cleanup.
     pub async fn prepare(
         &self,
         spec: ProcessSpec,
         deadline: Instant,
     ) -> Result<Prepared, PrepareError> {
-        let deadline = deadline.min(Instant::now() + self.options.timeouts.prepare);
-        let request = spec.wire().map_err(PrepareError::InvalidRequest)?;
-        let managed_execution =
-            request.execution() == lasper_guest_protocol::ExecutionKind::Detached;
-        let connection = self
-            .connect(
+        self.prepare_with_start_options(spec, &StartOptions::default(), deadline)
+            .await
+    }
+
+    /// Uses the planned Start options to check validity and negotiate features
+    /// before creating a worker. Pass the options to [`Session::start`] to apply
+    /// them. The final values may change within the negotiated limits.
+    pub async fn prepare_with_start_options(
+        &self,
+        spec: ProcessSpec,
+        start: &StartOptions,
+        deadline: Instant,
+    ) -> Result<Prepared, PrepareError> {
+        let request = request::to_prepare_request(&spec).map_err(PrepareError::InvalidRequest)?;
+        StartRequest::validate_terminal_size(request.execution(), start.terminal_size).map_err(
+            |error| PrepareError::InvalidRequest(RequestError::invalid("terminal_size", error)),
+        )?;
+        let (mut inner, info) = self
+            .prepare_request(
+                request,
+                FeatureSet::EMPTY,
+                start.execution_timeout,
                 deadline,
-                if managed_execution {
-                    lasper_guest_protocol::FeatureSet::MANAGED_EXECUTION
-                } else {
-                    lasper_guest_protocol::FeatureSet::EMPTY
-                },
             )
+            .await?;
+        let io = SessionIo::from_ready(inner.take_io().expect("Ready delivers data descriptors"))
+            .map_err(|e| PrepareError::Session {
+            error: e.into(),
+            last_snapshot: inner.snapshot(),
+        })?;
+        Ok(Prepared {
+            session: Session {
+                inner,
+                info,
+                close_once: Mutex::new(false),
+            },
+            io,
+        })
+    }
+
+    async fn prepare_request(
+        &self,
+        request: PrepareRequest<'_>,
+        mut required: FeatureSet,
+        execution_timeout: Option<Duration>,
+        deadline: Instant,
+    ) -> Result<(BrokerSession, RuntimeInfo), PrepareError> {
+        let deadline = deadline.min(Instant::now() + self.options.timeouts.prepare);
+        if let Some(timeout) = execution_timeout {
+            crate::session::execution_timeout_ms(timeout).map_err(|error| {
+                PrepareError::InvalidRequest(RequestError::invalid("execution_timeout", error))
+            })?;
+            required = required.union(FeatureSet::EXECUTION_TIMEOUT);
+        }
+        let connection = self
+            .connect(deadline, required)
             .await
             .map_err(PrepareError::Connect)?;
         let info = RuntimeInfo {
             hello: connection.hello(),
         };
-        spec.validate_profile(&request, info.hello.profile().capacities())
-            .map_err(PrepareError::InvalidRequest)?;
-        // Encode before handing the connection to the driver. No Prepare byte
-        // is sent on either capacity error, so no worker has been created.
-        let mut bytes = vec![0; info.hello.profile().capacities().max_control_frame_bytes as usize];
-        let frame = lasper_guest_protocol::PrepareRequestFrame::new(
-            2,
-            info.hello.response().broker_id(),
-            request.clone(),
-        );
-        let length = info
-            .hello
-            .protocol()
-            .encode_prepare_frame(&frame, &mut bytes)
-            .map_err(|error| match error {
-                lasper_guest_protocol::PrepareFrameError::Limit(
-                    lasper_guest_protocol::ControlLimitError::FrameTooLarge { declared, maximum },
-                ) => PrepareError::Capacity(PrepareCapacityError::FrameBytes {
-                    required: declared as usize,
-                    available: maximum as usize,
-                }),
-                error => PrepareError::InvalidRequest(invalid("process", error)),
-            })?;
-        let descriptors = PrepareReady::descriptor_count_for(request.execution());
-        let available = info.hello.limits().get().max_descriptors();
-        if descriptors > available {
-            return Err(PrepareError::Capacity(
-                PrepareCapacityError::ReadyDescriptors {
-                    required: descriptors,
-                    available,
-                },
-            ));
-        }
-        let encoded = crate::session::EncodedPrepare::from_frame(bytes, length);
-        let mut inner = BrokerSession::prepare_encoded(
+        // Reject requests that exceed the negotiated limits before the driver
+        // can send Prepare and create a worker.
+        let encoded = crate::session::EncodedPrepare::encode(&connection, request)
+            .map_err(PrepareError::encode)?;
+        let inner = BrokerSession::prepare_encoded(
             connection,
             encoded,
             deadline,
@@ -208,19 +202,6 @@ impl GuestClient {
             error,
             last_snapshot,
         })?;
-        let io = SessionIo::from_ready(inner.take_io().expect("Ready delivers data descriptors"))
-            .map_err(|e| PrepareError::Session {
-            error: e.into(),
-            last_snapshot: inner.snapshot(),
-        })?;
-        Ok(Prepared {
-            session: Session {
-                inner,
-                info,
-                managed_execution,
-                close_once: Mutex::new(false),
-            },
-            io,
-        })
+        Ok((inner, info))
     }
 }

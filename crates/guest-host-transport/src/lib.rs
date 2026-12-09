@@ -43,7 +43,7 @@ const SCM_PIDFD: libc::c_int = 4;
 
 pub use connection::BrokerConnectError;
 use connection::BrokerConnection;
-pub use identity::WorkerObservation;
+pub use identity::WorkerIdentityObservation;
 use identity::{IdentityWorker, UnixIdentityChannel, WorkerProcess};
 use preparation::{PreparedIo, PreparedWorker};
 use readiness::{WorkerHello, WorkerReadiness, WorkerReadinessError};
@@ -57,11 +57,14 @@ use stream::{HandshakeError, ReceivedControlFrame, UnixControlStream};
 pub use target::{MachineRegistration, MachineTarget, MachineTargetSource};
 
 pub use client::{
-    open_shell, ClientOptions, ClientTimeouts, GuestClient, ManagedResponse, PrepareCapacityError,
-    PrepareError, Prepared, ProcessSpec, Program, RequestError, RuntimeInfo, Session,
-    ShellOpenError, StartOptions, Stdio, DEFAULT_ENDPOINT,
+    open_shell, ClientOptions, ClientTimeouts, CommandPreview, DetachedLaunchError,
+    DetachedPreparation, DetachedProcessSpec, DetachedStartError, ExecutionInspection,
+    ExecutionSummary, ExecutionTimeout, GuestClient, PrepareCapacityError, PrepareError, Prepared,
+    ProcessSpec, Program, RequestError, RuntimeInfo, Session, ShellOpenError, StartOptions, Stdio,
+    StopOutcome, StopResult, DEFAULT_ENDPOINT,
 };
 pub use io::{PipeReader, PtyMaster, SessionIo};
+pub use lasper_guest_protocol::managed::{ExecutionId, Launch, Tree};
 pub use lasper_guest_protocol::{
     CleanupStatus, ExecutionStatus, ExitReason, ExitReport, ExitStatus, GuestFailure,
     GuestFailureStage, TerminalSize,

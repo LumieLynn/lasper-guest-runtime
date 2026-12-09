@@ -16,7 +16,6 @@ use tokio::io::{unix::AsyncFd, AsyncRead, AsyncWrite, ReadBuf};
 /// closes the local endpoints and can terminate a writer or PTY foreground group.
 #[derive(Debug)]
 pub enum SessionIo {
-    Detached,
     Terminal(PtyMaster),
     Pipes {
         stdout: PipeReader,
@@ -27,10 +26,8 @@ pub enum SessionIo {
 impl SessionIo {
     pub(crate) fn from_ready(io: crate::PreparedIo) -> io::Result<Self> {
         match io {
-            crate::PreparedIo::Detached => Ok(Self::Detached),
-            crate::PreparedIo::Terminal(fd) => {
-                Ok(Self::Terminal(PtyMaster(Fd::new(fd, ReadEio::PtyEof)?)))
-            }
+            crate::PreparedIo::Detached => Err(io::ErrorKind::InvalidData.into()),
+            crate::PreparedIo::Terminal(fd) => PtyMaster::from_owned_fd(fd).map(Self::Terminal),
             crate::PreparedIo::Pipes { stdout, stderr } => Ok(Self::Pipes {
                 stdout: PipeReader(Fd::new(stdout, ReadEio::Error)?),
                 stderr: PipeReader(Fd::new(stderr, ReadEio::Error)?),
@@ -48,6 +45,19 @@ pub struct PtyMaster(Fd);
 pub struct PipeReader(Fd);
 
 impl PtyMaster {
+    /// Registers an existing PTY master with the current Tokio runtime and
+    /// enables nonblocking I/O on its open file description.
+    pub fn from_owned_fd(fd: OwnedFd) -> io::Result<Self> {
+        Fd::new(fd, ReadEio::PtyEof).map(Self)
+    }
+
+    /// Borrows the read and write directions while leaving `resize` available.
+    /// Poll only one reader and one writer at a time. Readiness tracks one
+    /// waker per direction.
+    pub fn split(&self) -> (impl AsyncRead + '_, impl AsyncWrite + '_) {
+        (&self.0, &self.0)
+    }
+
     pub fn resize(&self, size: TerminalSize) -> io::Result<()> {
         let size = libc::winsize {
             ws_row: size.rows(),
@@ -93,7 +103,7 @@ impl AsyncRead for PtyMaster {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+        Pin::new(&mut &self.0).poll_read(cx, buf)
     }
 }
 impl AsyncRead for PipeReader {
@@ -102,7 +112,7 @@ impl AsyncRead for PipeReader {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+        Pin::new(&mut &self.0).poll_read(cx, buf)
     }
 }
 impl AsyncWrite for PtyMaster {
@@ -111,13 +121,13 @@ impl AsyncWrite for PtyMaster {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+        Pin::new(&mut &self.0).poll_write(cx, buf)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+        Pin::new(&mut &self.0).poll_flush(cx)
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+        Pin::new(&mut &self.0).poll_shutdown(cx)
     }
 }
 
@@ -149,7 +159,7 @@ impl Fd {
         })
     }
 }
-impl AsyncRead for Fd {
+impl AsyncRead for &Fd {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -192,7 +202,7 @@ impl AsyncRead for Fd {
         }
     }
 }
-impl AsyncWrite for Fd {
+impl AsyncWrite for &Fd {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,

@@ -1,9 +1,8 @@
-//! Converts owned process settings into the selected profile's request fields.
+//! Owned process settings and their conversion to a Prepare request.
 
-use super::{error::invalid, RequestError};
+use super::RequestError;
 use lasper_guest_protocol::{
-    CommandArgv, ExecutionKind, GuestProcess, PrepareRequest, ProcessEnvironment,
-    ProfileCapacities, TerminalSize,
+    CommandArgv, ExecutionKind, GuestProcess, PrepareRequest, ProcessEnvironment, TerminalSize,
 };
 use std::collections::BTreeMap;
 
@@ -14,67 +13,76 @@ pub struct ProcessSpec {
     pub stdio: Stdio,
     pub environment: BTreeMap<String, String>,
 }
+
+/// A detached command managed by execution ID.
+#[derive(Clone, Debug)]
+pub struct DetachedProcessSpec {
+    pub user: String,
+    pub argv: Vec<String>,
+    pub environment: BTreeMap<String, String>,
+    /// Chosen when preparing the command. The guest starts the timer when it accepts Start.
+    pub execution_timeout: Option<std::time::Duration>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Program {
     LoginShell,
     Argv(Vec<String>),
 }
+
 #[derive(Clone, Debug)]
 pub enum Stdio {
     Terminal { size: TerminalSize },
     Piped,
-    Detached,
 }
-impl ProcessSpec {
-    pub(super) fn wire(&self) -> Result<PrepareRequest<'_>, RequestError> {
-        let process = match &self.program {
-            Program::LoginShell => GuestProcess::LoginShell,
-            Program::Argv(args) => {
-                let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-                GuestProcess::Command(
-                    CommandArgv::new(&argv).map_err(|e| invalid("program.argv", e))?,
-                )
-            }
-        };
-        let environment = ProcessEnvironment::new(
-            self.environment
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-        )
-        .map_err(|e| invalid("environment", e))?;
-        let (execution, size) = match self.stdio {
-            Stdio::Terminal { size } => (ExecutionKind::Terminal, Some(size)),
-            Stdio::Piped => (ExecutionKind::Piped, None),
-            Stdio::Detached => (ExecutionKind::Detached, None),
-        };
-        PrepareRequest::new(&self.user, execution, process, environment, size)
-            .map_err(|e| invalid("process", e))
-    }
-    pub(super) fn validate_profile(
-        &self,
-        request: &PrepareRequest<'_>,
-        caps: &ProfileCapacities,
-    ) -> Result<(), RequestError> {
-        request
-            .environment()
-            .validate(caps)
-            .map_err(|e| invalid("environment", e))?;
-        if self.user.len() > caps.user_name_bytes {
-            return Err(invalid("user", "exceeds selected profile capacity"));
-        }
-        if let Program::Argv(args) = &self.program {
-            if args.len().saturating_sub(1) > caps.command_arguments
-                || args.iter().any(|a| a.len() > caps.command_argument_bytes)
-                || args.iter().map(String::len).sum::<usize>() + args.len().saturating_sub(1)
-                    > caps.command_total_bytes
-            {
-                return Err(invalid("program.argv", "exceeds selected profile capacity"));
-            }
-        }
-        Ok(())
-    }
+
+pub(super) fn to_prepare_request(spec: &ProcessSpec) -> Result<PrepareRequest<'_>, RequestError> {
+    let process = match &spec.program {
+        Program::LoginShell => GuestProcess::LoginShell,
+        Program::Argv(args) => command(args)?,
+    };
+    let (execution, size) = match spec.stdio {
+        Stdio::Terminal { size } => (ExecutionKind::Terminal, Some(size)),
+        Stdio::Piped => (ExecutionKind::Piped, None),
+    };
+    prepare_request(&spec.user, execution, process, &spec.environment, size)
+}
+
+pub(super) fn detached_request(
+    spec: &DetachedProcessSpec,
+) -> Result<PrepareRequest<'_>, RequestError> {
+    prepare_request(
+        &spec.user,
+        ExecutionKind::Detached,
+        command(&spec.argv)?,
+        &spec.environment,
+        None,
+    )
+}
+
+fn command(argv: &[String]) -> Result<GuestProcess<'_>, RequestError> {
+    CommandArgv::try_from_iter(argv.iter().map(String::as_str))
+        .map(GuestProcess::Command)
+        .map_err(|error| RequestError::invalid("program.argv", error))
+}
+
+fn prepare_request<'a>(
+    user: &'a str,
+    execution: ExecutionKind,
+    process: GuestProcess<'a>,
+    environment: &'a BTreeMap<String, String>,
+    size: Option<TerminalSize>,
+) -> Result<PrepareRequest<'a>, RequestError> {
+    let environment = ProcessEnvironment::new(
+        environment
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
+    .map_err(|error| RequestError::invalid("environment", error))?;
+    PrepareRequest::new(user, execution, process, environment, size)
+        .map_err(|error| RequestError::invalid("process", error))
 }
 
 #[cfg(test)]
-#[path = "../../tests/client/profile.rs"]
+#[path = "../../tests/client/request.rs"]
 mod tests;

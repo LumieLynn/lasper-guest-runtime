@@ -3,25 +3,29 @@
 use lasper_guest_protocol::{
     endpoint::MANAGEMENT_SOCKET_NAME_STR,
     managed::{
-        decode_response_header, CommandPreview, ExecutionTimeout, Request, Status,
-        COMMAND_PREVIEW_BYTES, COMMAND_PREVIEW_HEADER_BYTES, EXECUTION_TIMEOUT_BYTES,
-        RESPONSE_HEADER_BYTES, STATUS_BYTES,
+        self, decode_response_header, Inspection, Request, Status, RESPONSE_HEADER_BYTES,
+        STATUS_BYTES,
     },
+    BrokerId,
 };
-use std::io;
+use std::{io, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::{timeout_at, Instant};
 
 use super::{connect_endpoint, peer};
-use crate::{MachineTarget, ManagedResponse};
+use crate::{
+    CommandPreview, ExecutionId, ExecutionInspection, ExecutionSummary, ExecutionTimeout,
+    MachineTarget, StopOutcome, StopResult, Tree,
+};
 
-pub(crate) async fn manage(
+pub(crate) async fn exchange<T>(
     target: &MachineTarget,
     endpoint: &str,
     request: Request,
     deadline: Instant,
-) -> io::Result<ManagedResponse> {
+    read: impl AsyncFnOnce(&mut UnixStream) -> io::Result<T>,
+) -> io::Result<T> {
     let (directory, _) = endpoint
         .rsplit_once('/')
         .ok_or(io::ErrorKind::InvalidInput)?;
@@ -32,7 +36,7 @@ pub(crate) async fn manage(
             .map_err(io::Error::other)?;
         let peer = peer::identify(&stream, target)?;
         stream.write_all(&request.encode()).await?;
-        let response = read_response(&mut stream, request).await?;
+        let response = read(&mut stream).await?;
         target.verify_process(&peer)?;
         Ok(response)
     })
@@ -40,68 +44,151 @@ pub(crate) async fn manage(
     .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
-async fn read_response(stream: &mut UnixStream, request: Request) -> io::Result<ManagedResponse> {
-    let expected_id = match request {
-        Request::List => None,
-        Request::Inspect(id) | Request::Stop(id) => Some(id),
-    };
+async fn read_header(stream: &mut UnixStream) -> io::Result<(BrokerId, usize)> {
     let mut header = [0; RESPONSE_HEADER_BYTES];
     stream.read_exact(&mut header).await?;
-    let (broker, count) = decode_response_header(header).ok_or(io::ErrorKind::InvalidData)?;
-    if let Some(id) = expected_id {
-        if id.broker != broker {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "execution belongs to a different broker generation",
-            ));
-        }
-        if count > 1 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-    }
-
-    let mut statuses = Vec::new();
-    for _ in 0..count {
-        let mut bytes = [0; STATUS_BYTES];
-        stream.read_exact(&mut bytes).await?;
-        let status = Status::decode(bytes).ok_or(io::ErrorKind::InvalidData)?;
-        if expected_id.is_some_and(|id| id.preparation != status.preparation) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        // Grow with the records received. A count alone does not justify allocating.
-        statuses.try_reserve(1).map_err(io::Error::other)?;
-        statuses.push(status);
-    }
-
-    let (command, execution_timeout) = if matches!(request, Request::Inspect(_)) && count == 1 {
-        let command = read_command(stream).await?;
-        let mut bytes = [0; EXECUTION_TIMEOUT_BYTES];
-        stream.read_exact(&mut bytes).await?;
-        let timeout = ExecutionTimeout::decode(bytes).ok_or(io::ErrorKind::InvalidData)?;
-        (Some(command), Some(timeout))
-    } else {
-        (None, None)
-    };
-    Ok(ManagedResponse {
-        broker,
-        statuses,
-        command,
-        execution_timeout,
-    })
+    decode_response_header(header).ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-async fn read_command(stream: &mut UnixStream) -> io::Result<CommandPreview> {
-    let mut bytes = [0; COMMAND_PREVIEW_HEADER_BYTES + COMMAND_PREVIEW_BYTES];
+async fn read_summary(stream: &mut UnixStream, broker: BrokerId) -> io::Result<ExecutionSummary> {
+    let mut bytes = [0; STATUS_BYTES];
+    stream.read_exact(&mut bytes).await?;
+    let status = Status::decode(bytes).ok_or(io::ErrorKind::InvalidData)?;
+    Ok(summary(broker, status))
+}
+
+async fn read_single(
+    stream: &mut UnixStream,
+    id: ExecutionId,
+) -> io::Result<Option<ExecutionSummary>> {
+    let Some(broker) = read_single_broker(stream, id).await? else {
+        return Ok(None);
+    };
+    let summary = read_summary(stream, broker).await?;
+    if summary.id == id {
+        Ok(Some(summary))
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
+
+async fn read_single_broker(
+    stream: &mut UnixStream,
+    id: ExecutionId,
+) -> io::Result<Option<BrokerId>> {
+    let (broker, count) = read_header(stream).await?;
+    if broker != id.broker {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "execution belongs to a different broker generation",
+        ));
+    }
+    match count {
+        0 => Ok(None),
+        1 => Ok(Some(broker)),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+pub(crate) async fn read_list(stream: &mut UnixStream) -> io::Result<Vec<ExecutionSummary>> {
+    let (broker, count) = read_header(stream).await?;
+    let mut summaries = Vec::new();
+    for _ in 0..count {
+        let summary = read_summary(stream, broker).await?;
+        // Grow with the records received. A count alone does not justify allocating.
+        summaries.try_reserve(1).map_err(io::Error::other)?;
+        summaries.push(summary);
+    }
+    Ok(summaries)
+}
+
+pub(crate) async fn read_inspection(
+    stream: &mut UnixStream,
+    id: ExecutionId,
+) -> io::Result<Option<ExecutionInspection>> {
+    let Some(broker) = read_single_broker(stream, id).await? else {
+        return Ok(None);
+    };
+    let mut body = [0; managed::INSPECTION_MAX_BYTES];
     stream
-        .read_exact(&mut bytes[..COMMAND_PREVIEW_HEADER_BYTES])
+        .read_exact(&mut body[..managed::INSPECTION_PREFIX_BYTES])
         .await?;
-    let length = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
-    if length > COMMAND_PREVIEW_BYTES {
+    let body_length =
+        Inspection::encoded_len_from_prefix(&body[..managed::INSPECTION_PREFIX_BYTES])
+            .ok_or(io::ErrorKind::InvalidData)?;
+    stream
+        .read_exact(&mut body[managed::INSPECTION_PREFIX_BYTES..body_length])
+        .await?;
+    let inspection = Inspection::decode(&body[..body_length]).ok_or(io::ErrorKind::InvalidData)?;
+    if inspection.status.preparation != id.preparation {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let end = COMMAND_PREVIEW_HEADER_BYTES + length;
-    stream
-        .read_exact(&mut bytes[COMMAND_PREVIEW_HEADER_BYTES..end])
-        .await?;
-    CommandPreview::decode(&bytes[..end]).ok_or_else(|| io::ErrorKind::InvalidData.into())
+    let summary = summary(broker, inspection.status);
+    let command = command_preview(inspection.command)?;
+    let execution_timeout = match inspection.execution_timeout {
+        managed::ExecutionTimeout::NotStarted => ExecutionTimeout::NotStarted,
+        managed::ExecutionTimeout::Unbounded => ExecutionTimeout::Unbounded,
+        managed::ExecutionTimeout::AfterMillis(milliseconds) => {
+            ExecutionTimeout::After(Duration::from_millis(milliseconds))
+        }
+    };
+    Ok(Some(ExecutionInspection {
+        summary,
+        command,
+        execution_timeout,
+    }))
 }
+
+fn summary(broker: BrokerId, status: Status) -> ExecutionSummary {
+    ExecutionSummary {
+        id: ExecutionId {
+            broker,
+            preparation: status.preparation,
+        },
+        launch: status.launch,
+        tree: status.tree,
+        primary: status.primary,
+        reason: status.reason,
+    }
+}
+
+pub(crate) async fn read_stop(
+    stream: &mut UnixStream,
+    id: ExecutionId,
+) -> io::Result<Option<StopResult>> {
+    let Some(summary) = read_single(stream, id).await? else {
+        return Ok(None);
+    };
+    let outcome = match summary.tree {
+        Tree::Stopping => StopOutcome::Stopping,
+        Tree::Complete => StopOutcome::Complete,
+        Tree::GuardianLost => StopOutcome::GuardianLost,
+        Tree::Active => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    Ok(Some(StopResult {
+        id: summary.id,
+        launch: summary.launch,
+        primary: summary.primary,
+        reason: summary.reason,
+        outcome,
+    }))
+}
+
+fn command_preview(preview: Option<managed::CommandPreview>) -> io::Result<Option<CommandPreview>> {
+    let Some(preview) = preview else {
+        return Ok(None);
+    };
+    let arguments = std::str::from_utf8(preview.as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .split('\0')
+        .map(str::to_owned)
+        .collect();
+    Ok(Some(CommandPreview {
+        arguments,
+        truncated: preview.is_truncated(),
+    }))
+}
+
+#[cfg(test)]
+#[path = "../../tests/connection/management.rs"]
+mod tests;

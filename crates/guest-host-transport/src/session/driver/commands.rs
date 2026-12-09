@@ -212,7 +212,8 @@ impl Owner<'_> {
             options
                 .execution_timeout
                 .map(wire::execution_timeout_ms)
-                .transpose()?,
+                .transpose()
+                .map_err(wire::encoding)?,
         )
         .map_err(wire::encoding)?;
         let required = hello
@@ -224,14 +225,6 @@ impl Owner<'_> {
                 required,
                 available: hello.features(),
             });
-        }
-        if start
-            .execution_timeout_ms()
-            .is_some_and(|timeout| timeout > hello.profile().capacities().max_execution_timeout_ms)
-        {
-            return Err(BrokerSessionError::InvalidRequest(
-                "execution timeout exceeds the selected profile".into(),
-            ));
         }
         let maximum = self
             .connection

@@ -1,14 +1,17 @@
 use super::*;
-use lasper_guest_protocol::{CleanupStatus, ExecutionStatus, GuestFailure, GuestFailureStage};
+use lasper_guest_host_transport::{CleanupStatus, GuestFailure, GuestFailureStage};
 
 fn completed(reason: ExitReason, status: ExitStatus) -> ExitReport {
-    ExitReport::new(
-        ExecutionStatus::Started,
-        Some(status),
-        CleanupStatus::Complete,
-        reason,
-    )
-    .unwrap()
+    let execution = match reason {
+        ExitReason::PreparationExpired
+        | ExitReason::WorkerPreparationFailed
+        | ExitReason::ReadyDeliveryFailed
+        | ExitReason::Cancelled
+        | ExitReason::LeaseExpired
+        | ExitReason::WorkerExitedBeforeStart => ExecutionStatus::NotStarted,
+        _ => ExecutionStatus::Started,
+    };
+    ExitReport::new(execution, Some(status), CleanupStatus::Complete, reason).unwrap()
 }
 
 #[test]
@@ -166,6 +169,13 @@ fn exec_failures_and_unknown_start_have_distinct_cli_statuses() {
         )
         .unwrap();
         let error = exit_status(report).unwrap_err().context("execution ID");
+        assert_eq!(error_status(&error), expected);
+
+        let detached = match execution {
+            ExecutionStatus::Failed { errno } => DetachedLaunchError::ExecFailed(errno),
+            _ => DetachedLaunchError::TimedOut,
+        };
+        let error = anyhow::Error::new(detached).context("execution ID");
         assert_eq!(error_status(&error), expected);
     }
 }

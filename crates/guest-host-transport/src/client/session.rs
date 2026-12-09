@@ -3,7 +3,7 @@
 use super::{RuntimeInfo, StartOptions};
 use crate::{
     BrokerSession, BrokerSessionError, Completion, SessionSnapshot, StartError, StartOutcome,
-    WorkerObservation,
+    WorkerIdentityObservation,
 };
 use std::fmt;
 use tokio::{
@@ -11,13 +11,12 @@ use tokio::{
     time::Instant,
 };
 
-/// Unique control owner. Drop wakes the driver without waiting for its report.
-/// The driver requests cleanup for attached sessions and lets detached executions
-/// continue. Data descriptors and snapshot receivers do not keep it alive.
+/// Owns an attached execution. Dropping this handle triggers a cleanup request.
+/// [`Self::close`] also waits for the cleanup report. Data descriptors and
+/// snapshot receivers do not keep the session alive.
 pub struct Session {
     pub(super) inner: BrokerSession,
     pub(super) info: RuntimeInfo,
-    pub(super) managed_execution: bool,
     pub(super) close_once: Mutex<bool>,
 }
 
@@ -34,17 +33,7 @@ impl Session {
         &self.info
     }
 
-    /// Returns the cross-connection ID for managed executions. Attached sessions
-    /// are not registered with the management endpoint and return `None`.
-    pub fn managed_execution_id(&self) -> Option<lasper_guest_protocol::managed::ExecutionId> {
-        self.managed_execution
-            .then_some(lasper_guest_protocol::managed::ExecutionId {
-                broker: self.info.hello.response().broker_id(),
-                preparation: self.inner.preparation_id(),
-            })
-    }
-
-    pub fn observation(&self) -> &WorkerObservation {
+    pub fn observation(&self) -> &WorkerIdentityObservation {
         self.inner.observation()
     }
 
@@ -59,15 +48,14 @@ impl Session {
     pub async fn recheck(
         &mut self,
         deadline: Instant,
-    ) -> Result<&WorkerObservation, BrokerSessionError> {
+    ) -> Result<&WorkerIdentityObservation, BrokerSessionError> {
         self.inner.recheck_until(deadline).await
     }
 
     /// Rechecks identity before submitting Start. The reply confirms acceptance,
     /// while a later observation reports the exec result.
     ///
-    /// If this future is cancelled after submission, an attached execution is
-    /// closed. A detached execution keeps running and remains queryable by ID.
+    /// Cancelling this future after submission requests cleanup.
     pub async fn start(
         &mut self,
         options: StartOptions,
@@ -76,8 +64,8 @@ impl Session {
         self.inner.start_until(options, deadline).await
     }
 
-    /// Requests cleanup once and waits for its report. Drain the command's output
-    /// endpoints concurrently so it can make progress while cleanup is pending.
+    /// Cancels a preparation or requests cleanup of a submitted execution, then
+    /// waits for its report. Drain the command's output endpoints concurrently.
     pub async fn close(&self) -> Completion {
         {
             let mut closed = self.close_once.lock().await;

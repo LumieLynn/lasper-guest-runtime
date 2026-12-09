@@ -344,7 +344,6 @@ dependencies = [
  "anyhow",
  "clap",
  "lasper-guest-host-transport",
- "lasper-guest-protocol",
  "libc",
  "tempfile",
  "tokio",

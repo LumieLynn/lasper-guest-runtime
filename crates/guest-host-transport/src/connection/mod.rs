@@ -4,11 +4,9 @@
 //! attempt so a replacement broker cannot silently change this connection's target.
 
 mod endpoint;
-mod management;
+pub(crate) mod management;
 mod peer;
 mod socket;
-
-pub(crate) use management::manage;
 
 use lasper_guest_protocol::ControlLimits;
 use lasper_rootfs_path::RootfsAccess;

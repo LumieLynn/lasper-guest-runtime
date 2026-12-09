@@ -81,6 +81,28 @@ impl StartRequest {
         self.execution_timeout_ms
     }
 
+    /// Checks an explicit timeout against the build ceiling before a session
+    /// exists. A negotiated profile may impose a lower limit.
+    pub fn validate_execution_timeout_ms(timeout: u64) -> Result<(), SessionPayloadError> {
+        if (1..=MAX_EXECUTION_TIMEOUT_MS).contains(&timeout) {
+            Ok(())
+        } else {
+            Err(SessionPayloadError::InvalidExecutionTimeout)
+        }
+    }
+
+    /// Checks whether Start can set terminal dimensions for this execution kind.
+    pub fn validate_terminal_size(
+        execution: crate::ExecutionKind,
+        size: Option<TerminalSize>,
+    ) -> Result<(), SessionPayloadError> {
+        match (execution, size) {
+            (crate::ExecutionKind::Terminal, _)
+            | (crate::ExecutionKind::Piped | crate::ExecutionKind::Detached, None) => Ok(()),
+            _ => Err(SessionPayloadError::InvalidTerminalSize),
+        }
+    }
+
     pub(crate) fn encode_payload(&self, output: &mut [u8]) -> Result<usize, PayloadCodecError> {
         encode_json_payload(self, output)
     }
@@ -111,17 +133,10 @@ impl StartRequest {
     }
 
     fn validate_for(&self, request: &PrepareRequestFrame<'_>) -> Result<(), SessionPayloadError> {
-        if self
-            .execution_timeout_ms
-            .is_some_and(|timeout| !(1..=MAX_EXECUTION_TIMEOUT_MS).contains(&timeout))
-        {
-            return Err(SessionPayloadError::InvalidExecutionTimeout);
+        if let Some(timeout) = self.execution_timeout_ms {
+            Self::validate_execution_timeout_ms(timeout)?;
         }
-        match (request.request().execution(), self.terminal_size) {
-            (crate::ExecutionKind::Terminal, _)
-            | (crate::ExecutionKind::Piped | crate::ExecutionKind::Detached, None) => Ok(()),
-            _ => Err(SessionPayloadError::InvalidTerminalSize),
-        }
+        Self::validate_terminal_size(request.request().execution(), self.terminal_size)
     }
 }
 

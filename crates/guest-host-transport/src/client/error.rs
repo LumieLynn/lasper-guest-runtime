@@ -1,4 +1,5 @@
 use crate::{BrokerConnectError, BrokerSessionError, SessionSnapshot};
+use lasper_guest_protocol::{ControlLimitError, PrepareFrameError, PrepareRequestField};
 use std::fmt;
 
 #[derive(Clone, Debug)]
@@ -6,12 +7,24 @@ pub struct RequestError {
     pub field: &'static str,
     pub message: String,
 }
-impl fmt::Display for RequestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.field, self.message)
+
+impl RequestError {
+    pub fn invalid(field: &'static str, error: impl fmt::Debug) -> Self {
+        Self {
+            field,
+            message: format!("{error:?}"),
+        }
     }
 }
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.field, self.message)
+    }
+}
+
 impl std::error::Error for RequestError {}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrepareCapacityError {
     FrameBytes { required: usize, available: usize },
@@ -47,9 +60,33 @@ impl std::error::Error for PrepareError {
         }
     }
 }
-pub(super) fn invalid(field: &'static str, message: impl fmt::Debug) -> RequestError {
-    RequestError {
-        field,
-        message: format!("{message:?}"),
+
+impl PrepareError {
+    pub(super) fn encode(error: PrepareFrameError) -> Self {
+        match error {
+            PrepareFrameError::Limit(ControlLimitError::FrameTooLarge { declared, maximum }) => {
+                Self::Capacity(PrepareCapacityError::FrameBytes {
+                    required: declared as usize,
+                    available: maximum as usize,
+                })
+            }
+            PrepareFrameError::Limit(ControlLimitError::TooManyDescriptors {
+                declared,
+                maximum,
+            }) => Self::Capacity(PrepareCapacityError::ReadyDescriptors {
+                required: declared,
+                available: maximum,
+            }),
+            PrepareFrameError::InvalidRequestField(field) => {
+                let field = match field {
+                    PrepareRequestField::User => "user",
+                    PrepareRequestField::Argv => "program.argv",
+                    PrepareRequestField::Environment => "environment",
+                    PrepareRequestField::Stdio => "stdio",
+                };
+                Self::InvalidRequest(RequestError::invalid(field, "invalid for selected profile"))
+            }
+            error => Self::InvalidRequest(RequestError::invalid("process", error)),
+        }
     }
 }

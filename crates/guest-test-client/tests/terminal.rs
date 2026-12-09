@@ -9,7 +9,7 @@ use tokio::{
 async fn empty_io_does_not_wait_for_readiness() {
     use std::future::Future;
     let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    let mut fd = Fd::new(socket.into(), ReadEio::Error).unwrap();
+    let mut fd = Fd::new(socket.into()).unwrap();
     {
         let mut empty = [];
         let mut read = std::pin::pin!(fd.read(&mut empty));
@@ -64,9 +64,10 @@ async fn relay_preserves_binary_data_resizes_and_restores_on_cancellation() {
             unsafe { libc::tcsetattr(guest_slave.as_raw_fd(), libc::TCSANOW, &raw) },
             0
         );
-        let task = tokio::spawn(async move { terminal.relay(guest_master).await });
-        let mut host = Fd::new(host_master, ReadEio::PtyEof).unwrap();
-        let mut guest = Fd::new(guest_slave, ReadEio::Error).unwrap();
+        let master = PtyMaster::from_owned_fd(guest_master).unwrap();
+        let task = tokio::spawn(async move { terminal.relay(master).await });
+        let mut host = PtyMaster::from_owned_fd(host_master).unwrap();
+        let mut guest = Fd::new(guest_slave).unwrap();
         phase = "enter raw mode";
         // Wait for raw mode before sending bytes which canonical mode
         // would interpret (including Ctrl-C and Ctrl-D).
@@ -82,16 +83,7 @@ async fn relay_preserves_binary_data_resizes_and_restores_on_cancellation() {
         assert_eq!(received, payload);
 
         phase = "propagate resize";
-        let window = libc::winsize {
-            ws_row: 41,
-            ws_col: 113,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        assert_eq!(
-            unsafe { libc::ioctl(host.io.get_ref().as_raw_fd(), libc::TIOCSWINSZ, &window) },
-            0
-        );
+        host.resize(TerminalSize::new(113, 41).unwrap()).unwrap();
         assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGWINCH) }, 0);
         while size(guest.io.get_ref().as_raw_fd()).unwrap() != TerminalSize::new(113, 41).unwrap() {
             tokio::task::yield_now().await;
@@ -128,8 +120,9 @@ async fn relay_drains_final_output_and_restores_on_guest_exit() {
         };
         let (guest_master, guest_slave) = pty();
         let mut guest = File::from(guest_slave);
-        let task = tokio::spawn(async move { terminal.relay(guest_master).await });
-        let mut host = Fd::new(host_master, ReadEio::PtyEof).unwrap();
+        let master = PtyMaster::from_owned_fd(guest_master).unwrap();
+        let task = tokio::spawn(async move { terminal.relay(master).await });
+        let mut host = PtyMaster::from_owned_fd(host_master).unwrap();
         while read_attributes(check.as_raw_fd()).unwrap().c_lflag & libc::ICANON != 0 {
             tokio::task::yield_now().await;
         }
@@ -151,7 +144,7 @@ async fn relay_drains_final_output_and_restores_on_guest_exit() {
 async fn read_eio_policy_distinguishes_pty_eof_from_errors() {
     let (master, slave) = pty();
     drop(slave);
-    let mut master = Fd::new(master, ReadEio::PtyEof).unwrap();
+    let mut master = PtyMaster::from_owned_fd(master).unwrap();
     assert_eq!(
         timeout(Duration::from_secs(1), master.read(&mut [0; 16]))
             .await
@@ -161,7 +154,7 @@ async fn read_eio_policy_distinguishes_pty_eof_from_errors() {
     );
     let (master, slave) = pty();
     drop(slave);
-    let mut terminal = Fd::new(master, ReadEio::Error).unwrap();
+    let mut terminal = Fd::new(master).unwrap();
     assert_eq!(
         timeout(Duration::from_secs(1), terminal.read(&mut [0; 16]))
             .await

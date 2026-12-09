@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
-use lasper_guest_host_transport::{Completion, StartSubmission};
-use lasper_guest_protocol::{ExecutionStatus, ExitReason, ExitReport, ExitStatus};
+use lasper_guest_host_transport::{
+    Completion, DetachedLaunchError, ExecutionStatus, ExitReason, ExitReport, ExitStatus,
+    StartSubmission,
+};
 
 #[derive(Debug)]
 pub struct ExecFailure(pub i32);
@@ -18,8 +20,15 @@ impl std::fmt::Display for ExecFailure {
 impl std::error::Error for ExecFailure {}
 
 pub fn error_status(error: &anyhow::Error) -> u8 {
-    match error.downcast_ref::<ExecFailure>() {
-        Some(ExecFailure(libc::ENOENT | libc::ENOTDIR)) => 127,
+    let exec_errno = error
+        .downcast_ref::<ExecFailure>()
+        .map(|failure| failure.0)
+        .or_else(|| match error.downcast_ref::<DetachedLaunchError>() {
+            Some(DetachedLaunchError::ExecFailed(errno)) => Some(*errno),
+            _ => None,
+        });
+    match exec_errno {
+        Some(libc::ENOENT | libc::ENOTDIR) => 127,
         Some(_) => 126,
         None => 125,
     }

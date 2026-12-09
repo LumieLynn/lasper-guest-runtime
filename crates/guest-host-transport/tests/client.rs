@@ -1,6 +1,6 @@
 use lasper_guest_host_transport::{
-    ClientOptions, GuestClient, PrepareCapacityError, PrepareError, ProcessSpec, Program,
-    StartSubmission, Stdio,
+    ClientOptions, DetachedProcessSpec, GuestClient, PrepareCapacityError, PrepareError,
+    ProcessSpec, Program, SessionPhase, StartOptions, StartSubmission, Stdio, TerminalSize,
 };
 use lasper_guest_protocol::{
     BrokerId, ControlFrameHeader, ControlLimits, ExecutionKind, FeatureSet, GuestProcess,
@@ -106,6 +106,154 @@ async fn required_features_are_checked_against_the_build_manifest() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn invalid_detached_timeouts_are_rejected_before_connecting() {
+    let directory = tempfile::tempdir().unwrap();
+    let endpoint = directory.path().join("broker.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = GuestClient::new(
+        target::current_target().await,
+        ClientOptions {
+            endpoint: endpoint.to_str().unwrap().into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for timeout in [
+        Duration::ZERO,
+        StartOptions::MAX_EXECUTION_TIMEOUT + Duration::from_nanos(1),
+        Duration::MAX,
+    ] {
+        let result = client
+            .prepare_detached(
+                DetachedProcessSpec {
+                    user: "root".into(),
+                    argv: vec!["/bin/true".into()],
+                    environment: Default::default(),
+                    execution_timeout: Some(timeout),
+                },
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(PrepareError::InvalidRequest(error)) if error.field == "execution_timeout"
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_attached_start_options_are_rejected_before_connecting() {
+    let directory = tempfile::tempdir().unwrap();
+    let endpoint = directory.path().join("broker.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = GuestClient::new(
+        target::current_target().await,
+        ClientOptions {
+            endpoint: endpoint.to_str().unwrap().into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let spec = ProcessSpec {
+        user: "root".into(),
+        program: Program::Argv(vec!["/bin/true".into()]),
+        stdio: Stdio::Piped,
+        environment: Default::default(),
+    };
+
+    for (options, field) in [
+        (
+            StartOptions {
+                terminal_size: Some(TerminalSize::new(80, 24).unwrap()),
+                ..Default::default()
+            },
+            "terminal_size",
+        ),
+        (
+            StartOptions {
+                execution_timeout: Some(Duration::ZERO),
+                ..Default::default()
+            },
+            "execution_timeout",
+        ),
+        (
+            StartOptions {
+                execution_timeout: Some(
+                    StartOptions::MAX_EXECUTION_TIMEOUT + Duration::from_nanos(1),
+                ),
+                ..Default::default()
+            },
+            "execution_timeout",
+        ),
+    ] {
+        let result = client
+            .prepare_with_start_options(
+                spec.clone(),
+                &options,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await;
+        assert!(matches!(result, Err(PrepareError::InvalidRequest(error)) if error.field == field));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[tokio::test]
+async fn prepare_declares_the_capabilities_of_a_timed_detached_start_in_hello() {
+    use tokio::io::AsyncReadExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let endpoint = directory.path().join("broker.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    let client = GuestClient::new(
+        target::current_target().await,
+        ClientOptions {
+            endpoint: endpoint.to_str().unwrap().into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let prepare = client.prepare_detached(
+        DetachedProcessSpec {
+            user: "root".into(),
+            argv: vec!["/bin/true".into()],
+            environment: Default::default(),
+            execution_timeout: Some(Duration::from_secs(5)),
+        },
+        deadline,
+    );
+    let read_hello = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = [0; CONTROL_FRAME_HEADER_BYTES];
+        stream.read_exact(&mut header).await.unwrap();
+        let header = ControlFrameHeader::decode(&header).unwrap();
+        assert_eq!(header.kind(), MessageKind::HelloRequest);
+        let mut payload = [0; HELLO_PAYLOAD_BUFFER_BYTES];
+        let payload = &mut payload[..header.payload_bytes() as usize];
+        stream.read_exact(payload).await.unwrap();
+        HelloRequest::decode_payload(payload).unwrap()
+    };
+    let (result, request) =
+        tokio::time::timeout_at(deadline, async { tokio::join!(prepare, read_hello) })
+            .await
+            .unwrap();
+    let required = FeatureSet::MANAGED_EXECUTION.union(FeatureSet::EXECUTION_TIMEOUT);
+    assert!(request.required_features().contains(required));
+    assert!(matches!(result, Err(PrepareError::Connect(_))));
 }
 
 #[tokio::test]
@@ -239,9 +387,16 @@ async fn prepare_capacity_is_checked_after_hello_before_any_prepare_byte() {
                 })),
             ) => {}
             (None, Err(PrepareError::Session { last_snapshot, .. })) => {
-                assert_eq!(last_snapshot.submission, StartSubmission::NotSubmitted)
+                assert_eq!(last_snapshot.submission, StartSubmission::NotSubmitted);
+                assert!(matches!(
+                    last_snapshot.phase,
+                    SessionPhase::Preparing | SessionPhase::Finished
+                ))
             }
-            _ => panic!("unexpected Prepare capacity result"),
+            (expected, Err(error)) => {
+                panic!("unexpected Prepare capacity result for {expected:?}: {error}")
+            }
+            (expected, Ok(_)) => panic!("Prepare unexpectedly succeeded for {expected:?}"),
         }
         server.join().unwrap();
     }

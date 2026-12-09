@@ -14,9 +14,10 @@ use lasper_guest_host_transport::raw::{
 #[path = "support/worker.rs"]
 mod worker;
 use lasper_guest_protocol::{
-    BrokerId, CommandArgv, CompatibilityError, ControlFrameHeader, ControlLimits, ExecutionKind,
-    FeatureSet, GuestProcess, HelloRequest, HelloResponse, MessageKind, PreparationId,
-    PrepareReady, PrepareRequest, PrepareRequestFrame, TerminalSize, CONTROL_FRAME_HEADER_BYTES,
+    BrokerId, CommandArgv, CompatibilityError, ControlFrameHeader, ControlLimitError,
+    ControlLimits, ExecutionKind, FeatureSet, GuestProcess, HelloRequest, HelloResponse,
+    MessageKind, PreparationId, PrepareFrameError, PrepareReady, PrepareRequest,
+    PrepareRequestFrame, TerminalSize, CONTROL_FRAME_HEADER_BYTES,
 };
 use lasper_guest_runtime::readiness::{GuestHelloError, GuestWorkerReadiness};
 use lasper_guest_runtime::transport::GuestControlStream;
@@ -536,14 +537,12 @@ fn pipe_readers() -> [OwnedFd; 2] {
 #[tokio::test]
 async fn another_workers_pty_cannot_be_combined_with_valid_identity_resources() {
     let readiness = readiness().await;
-    let request = readiness
-        .prepare(
-            17,
-            preparation_request(ExecutionKind::Terminal)
-                .request()
-                .clone(),
-        )
-        .unwrap();
+    let request = readiness.request_frame(
+        17,
+        preparation_request(ExecutionKind::Terminal)
+            .request()
+            .clone(),
+    );
     let ready = request
         .ready_frame(
             PrepareReady::new(PreparationId::new([8; 16]), request.broker_id(), 30_000).unwrap(),
@@ -573,14 +572,12 @@ async fn another_workers_pty_cannot_be_combined_with_valid_identity_resources() 
 #[tokio::test]
 async fn terminal_assignment_is_rechecked_before_accepting_another_observation() {
     let readiness = readiness().await;
-    let request = readiness
-        .prepare(
-            17,
-            preparation_request(ExecutionKind::Terminal)
-                .request()
-                .clone(),
-        )
-        .unwrap();
+    let request = readiness.request_frame(
+        17,
+        preparation_request(ExecutionKind::Terminal)
+            .request()
+            .clone(),
+    );
     let ready = request
         .ready_frame(
             PrepareReady::new(PreparationId::new([8; 16]), request.broker_id(), 30_000).unwrap(),
@@ -711,20 +708,26 @@ async fn insufficient_descriptor_limit_is_rejected_before_sending_prepare() {
     .await
     .unwrap();
     let request = preparation_request(ExecutionKind::Terminal);
+    let frame = readiness.request_frame(17, request.request().clone());
     assert!(matches!(
-        readiness.prepare(17, request.request().clone()),
-        Err(WorkerReadinessError::DescriptorLimit {
-            required: 3,
-            available: 2
-        })
+        readiness.validate_ready_descriptors(frame.request().execution()),
+        Err(PrepareFrameError::Limit(
+            ControlLimitError::TooManyDescriptors {
+                declared: 3,
+                maximum: 2
+            }
+        ))
     ));
     let request = preparation_request(ExecutionKind::Piped);
+    let frame = readiness.request_frame(17, request.request().clone());
     assert!(matches!(
-        readiness.prepare(17, request.request().clone()),
-        Err(WorkerReadinessError::DescriptorLimit {
-            required: 4,
-            available: 2
-        })
+        readiness.validate_ready_descriptors(frame.request().execution()),
+        Err(PrepareFrameError::Limit(
+            ControlLimitError::TooManyDescriptors {
+                declared: 4,
+                maximum: 2
+            }
+        ))
     ));
 }
 

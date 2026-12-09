@@ -1,7 +1,8 @@
 use super::fixture::{command, exit_report, final_exit, ready, reply, Server, BROKER, PREPARATION};
 use crate::control::{receive_guest_frame, send_guest_frame};
 use lasper_guest_host_transport::{
-    BrokerSessionError, SessionPhase, StartError, StartOptions, StartOutcome,
+    BrokerSessionError, DetachedProcessSpec, DetachedStartError, SessionPhase, StartError,
+    StartOptions, StartOutcome,
 };
 use lasper_guest_protocol::{
     CleanupStatus, ErrorFrame, ExecutionStatus, ExitReason, ExitReport, ExitStatus, GuestErrorCode,
@@ -9,7 +10,7 @@ use lasper_guest_protocol::{
     StartAcceptedFrame, TerminalSize, MAX_EXECUTION_TIMEOUT_MS,
 };
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 
 #[tokio::test]
 async fn a_control_reply_in_place_of_start_ack_keeps_the_outcome_unknown() {
@@ -225,6 +226,61 @@ async fn lost_start_ack_is_unknown_and_the_start_is_never_sent_twice() {
 }
 
 #[tokio::test]
+async fn detached_start_with_a_lost_ack_returns_the_prepared_execution_id() {
+    let request = lasper_guest_protocol::PrepareRequest::new(
+        "alice",
+        lasper_guest_protocol::ExecutionKind::Detached,
+        super::fixture::request().process().clone(),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let server = Server::spawn_for_request(request, |guest, request| {
+        let protocol =
+            super::fixture::protocol_with(lasper_guest_protocol::FeatureSet::MANAGED_EXECUTION);
+        let _worker = ready(&guest, &request, 45_000);
+        let recheck = command(&guest, &request);
+        assert_eq!(recheck.kind(), PreparationControlKind::Recheck);
+        super::fixture::reply_with_protocol(&guest, recheck, 45_000, protocol);
+        let mut bytes = [0; 4096];
+        let frame = receive_guest_frame(&guest, &mut bytes).unwrap();
+        protocol
+            .decode_start_frame(
+                frame.header().request_id(),
+                &request,
+                PREPARATION,
+                frame.header(),
+                frame.payload(),
+                frame.descriptors().len(),
+            )
+            .unwrap();
+        // Disconnect after receiving Start, without acknowledging it.
+    });
+    let client = server.client(Default::default()).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let prepared = client
+        .prepare_detached(
+            DetachedProcessSpec {
+                user: "alice".into(),
+                argv: vec!["/bin/true".into()],
+                environment: Default::default(),
+                execution_timeout: None,
+            },
+            deadline,
+        )
+        .await
+        .unwrap();
+    let id = prepared.id();
+    assert_eq!(id.broker, BROKER);
+    assert_eq!(id.preparation, PREPARATION);
+    assert!(matches!(
+        prepared.start(deadline).await,
+        Err(DetachedStartError::Unconfirmed { id: uncertain, .. }) if uncertain == id
+    ));
+    server.finish().await;
+}
+
+#[tokio::test]
 async fn cancelling_committed_start_sends_close_without_waiting_for_ack() {
     let (seen, observed) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
@@ -333,7 +389,17 @@ async fn start_ack_after_exit_progress_is_validated_without_reopening_the_sessio
             .encode_start_accepted(&accepted, &mut bytes)
             .unwrap();
         send_guest_frame(&guest, header, &bytes[..length], &[]).unwrap();
-        final_exit(&guest, &request, ExitReason::WorkerExited);
+        exit_report(
+            &guest,
+            &request,
+            ExitReport::new(
+                report.execution(),
+                report.exit(),
+                CleanupStatus::Complete,
+                report.reason(),
+            )
+            .unwrap(),
+        );
     });
     let mut session = server.prepare().await;
     assert!(matches!(

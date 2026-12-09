@@ -219,6 +219,12 @@ impl<'a> CommandArgv<'a> {
     }
 
     pub fn new(argv: &[&'a str]) -> Result<Self, PayloadCodecError> {
+        Self::try_from_iter(argv.iter().copied())
+    }
+
+    pub fn try_from_iter(
+        argv: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, PayloadCodecError> {
         let mut result = Self {
             values: Vec::new(),
             total_bytes: 0,
@@ -499,28 +505,40 @@ impl<'a> PrepareRequest<'a> {
         &self,
         capacities: &crate::ProfileCapacities,
     ) -> Result<(), PayloadCodecError> {
-        validate_user_name(self.user.as_str())?;
+        self.validate_fields(capacities)
+            .map_err(|_| PayloadCodecError::InvalidRequest)
+    }
+
+    pub(crate) fn validate_fields(
+        &self,
+        capacities: &crate::ProfileCapacities,
+    ) -> Result<(), PrepareRequestField> {
+        validate_user_name(self.user.as_str()).map_err(|_| PrepareRequestField::User)?;
         if self.user.len() > capacities.user_name_bytes {
-            return Err(PayloadCodecError::InvalidRequest);
+            return Err(PrepareRequestField::User);
         }
-        self.environment.validate(capacities)?;
+        self.environment
+            .validate(capacities)
+            .map_err(|_| PrepareRequestField::Environment)?;
         if let GuestProcess::Command(argv) = &self.process {
-            argv.validate_with(capacities)?;
+            argv.validate_with(capacities)
+                .map_err(|_| PrepareRequestField::Argv)?;
         }
         match self.execution {
             ExecutionKind::Terminal => {
                 self.initial_size
-                    .ok_or(PayloadCodecError::InvalidRequest)?
-                    .validate()?;
+                    .ok_or(PrepareRequestField::Stdio)?
+                    .validate()
+                    .map_err(|_| PrepareRequestField::Stdio)?;
             }
             ExecutionKind::Piped | ExecutionKind::Detached => {
                 if self.execution == ExecutionKind::Detached
                     && !matches!(self.process, GuestProcess::Command(_))
                 {
-                    return Err(PayloadCodecError::InvalidRequest);
+                    return Err(PrepareRequestField::Stdio);
                 }
                 if self.initial_size.is_some() {
-                    return Err(PayloadCodecError::InvalidRequest);
+                    return Err(PrepareRequestField::Stdio);
                 }
             }
         }
@@ -818,12 +836,21 @@ impl PrepareReadyFrame {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrepareRequestField {
+    User,
+    Argv,
+    Environment,
+    Stdio,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrepareFrameError {
     Frame(ControlFrameError),
     Header(ControlFrameHeaderError),
     ProtocolVersion(crate::ProtocolVersionMismatch),
     Limit(crate::ControlLimitError),
     Payload(PayloadCodecError),
+    InvalidRequestField(PrepareRequestField),
     UnexpectedMessageKind {
         expected: MessageKind,
         actual: MessageKind,

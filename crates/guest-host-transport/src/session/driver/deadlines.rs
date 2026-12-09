@@ -46,12 +46,14 @@ impl Owner<'_> {
         {
             return Err(BrokerSessionError::Deadline);
         }
-        if self.phase() == SessionPhase::Prepared
-            && (now >= self.lease_deadline
-                || self
-                    .operation
-                    .as_ref()
-                    .is_some_and(|operation| now >= operation.deadline()))
+        if matches!(
+            self.phase(),
+            SessionPhase::Preparing | SessionPhase::Prepared
+        ) && (now >= self.lease_deadline
+            || self
+                .operation
+                .as_ref()
+                .is_some_and(|operation| now >= operation.deadline()))
         {
             self.invalidate_preparation(BrokerSessionError::Deadline)?;
         } else if self
@@ -75,7 +77,11 @@ impl Owner<'_> {
                 .map(|request| request.deadline),
             self.operation.as_ref().map(Operation::deadline),
             self.queued.as_ref().map(Command::deadline),
-            (self.phase() == SessionPhase::Prepared).then_some(self.lease_deadline),
+            matches!(
+                self.phase(),
+                SessionPhase::Preparing | SessionPhase::Prepared
+            )
+            .then_some(self.lease_deadline),
         ]
         .into_iter()
         .flatten()

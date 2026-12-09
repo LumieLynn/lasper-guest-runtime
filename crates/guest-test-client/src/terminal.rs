@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use lasper_guest_protocol::TerminalSize;
+use lasper_guest_host_transport::{PtyMaster, TerminalSize};
 use std::{
     fs::{File, OpenOptions},
     io,
@@ -36,7 +36,7 @@ impl Terminal {
     pub fn size(&self) -> Result<TerminalSize> {
         size(self.file.as_raw_fd())
     }
-    pub async fn relay(&self, master: OwnedFd) -> Result<()> {
+    pub async fn relay(&self, master: PtyMaster) -> Result<()> {
         let mut raw = self.original;
         unsafe { libc::cfmakeraw(&mut raw) };
         if unsafe { libc::tcsetattr(self.file.as_raw_fd(), libc::TCSANOW, &raw) } < 0 {
@@ -47,15 +47,13 @@ impl Terminal {
             fd: self.file.as_raw_fd(),
             original: self.original,
         };
-        let host = Fd::new(self.file.try_clone()?.into(), ReadEio::Error)?;
-        let guest = Fd::new(master, ReadEio::PtyEof)?;
-        let master_fd = guest.io.get_ref().as_raw_fd();
+        let host = Fd::new(self.file.try_clone()?.into())?;
         let mut resize = signal(SignalKind::window_change())?;
         // A fresh size read after subscription covers resizes during Prepare/Start.
         // Later SIGWINCH notifications cover subsequent size changes.
-        set_size(master_fd, self.size()?)?;
+        master.resize(self.size()?)?;
         let (mut host_read, mut host_write) = tokio::io::split(host);
-        let (mut guest_read, mut guest_write) = tokio::io::split(guest);
+        let (mut guest_read, mut guest_write) = master.split();
         // Recreating copy futures after a resize would discard buffered bytes.
         // Guest output must still drain after the guest stops accepting input.
         let input = tokio::io::copy(&mut host_read, &mut guest_write);
@@ -74,7 +72,7 @@ impl Terminal {
                     }
                 }
                 _ = resize.recv() => {
-                    set_size(master_fd, self.size()?)?;
+                    master.resize(self.size()?)?;
                 }
             }
         }
@@ -110,32 +108,11 @@ fn size(fd: i32) -> Result<TerminalSize> {
         .map_err(|e| anyhow::anyhow!("invalid terminal size: {e:?}"))
 }
 
-fn set_size(fd: i32, size: TerminalSize) -> Result<()> {
-    let window = libc::winsize {
-        ws_row: size.rows(),
-        ws_col: size.cols(),
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    if unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &window) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum ReadEio {
-    Error,
-    // A Linux PTY master reports EIO once the last slave has closed.
-    PtyEof,
-}
-
 struct Fd {
     io: AsyncFd<OwnedFd>,
-    read_eio: ReadEio,
 }
 impl Fd {
-    fn new(fd: OwnedFd, read_eio: ReadEio) -> io::Result<Self> {
+    fn new(fd: OwnedFd) -> io::Result<Self> {
         let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
         if flags < 0
             || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
@@ -146,7 +123,6 @@ impl Fd {
         // replaces or closes the descriptor through a borrowed raw fd.
         Ok(Self {
             io: unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)?,
-            read_eio,
         })
     }
 }
@@ -173,14 +149,7 @@ impl AsyncRead for Fd {
                 if count >= 0 {
                     return Ok(count as usize);
                 }
-                let error = io::Error::last_os_error();
-                if matches!(self.read_eio, ReadEio::PtyEof)
-                    && error.raw_os_error() == Some(libc::EIO)
-                {
-                    Ok(0)
-                } else {
-                    Err(error)
-                }
+                Err(io::Error::last_os_error())
             });
             match result {
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,

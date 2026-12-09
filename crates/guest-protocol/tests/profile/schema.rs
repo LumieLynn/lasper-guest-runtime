@@ -621,6 +621,88 @@ fn negotiated_schema_changes_prepare_start_and_exit_payloads() {
 }
 
 #[test]
+fn prepare_frame_reports_fields_outside_selected_capacities() {
+    use crate::PrepareRequestField;
+
+    let base = protocol_profiles()[0];
+    let request = PrepareRequestFrame::new(
+        11,
+        BrokerId::new([1; 16]),
+        PrepareRequest::new(
+            "alice",
+            ExecutionKind::Piped,
+            GuestProcess::Command(CommandArgv::new(&["/bin/true", "arg"]).unwrap()),
+            ProcessEnvironment::new([("EXTRA", "value")]).unwrap(),
+            None,
+        )
+        .unwrap(),
+    );
+    let capacities = ProfileCapacities {
+        user_name_bytes: 5,
+        command_arguments: 1,
+        command_argument_bytes: 9,
+        command_total_bytes: 13,
+        environment_entries: 1,
+        environment_bytes: 12,
+        ..*base.capacities()
+    };
+    let profile = ProtocolProfile { capacities, ..base };
+    let mut bytes = [0; 4096];
+    profile.encode_prepare_frame(&request, &mut bytes).unwrap();
+
+    for (capacities, field) in [
+        (
+            ProfileCapacities {
+                user_name_bytes: 4,
+                ..capacities
+            },
+            PrepareRequestField::User,
+        ),
+        (
+            ProfileCapacities {
+                command_arguments: 0,
+                ..capacities
+            },
+            PrepareRequestField::Argv,
+        ),
+        (
+            ProfileCapacities {
+                command_argument_bytes: 8,
+                ..capacities
+            },
+            PrepareRequestField::Argv,
+        ),
+        (
+            ProfileCapacities {
+                command_total_bytes: 12,
+                ..capacities
+            },
+            PrepareRequestField::Argv,
+        ),
+        (
+            ProfileCapacities {
+                environment_entries: 0,
+                ..capacities
+            },
+            PrepareRequestField::Environment,
+        ),
+        (
+            ProfileCapacities {
+                environment_bytes: 11,
+                ..capacities
+            },
+            PrepareRequestField::Environment,
+        ),
+    ] {
+        let profile = ProtocolProfile { capacities, ..base };
+        assert_eq!(
+            profile.encode_prepare_frame(&request, &mut bytes),
+            Err(PrepareFrameError::InvalidRequestField(field))
+        );
+    }
+}
+
+#[test]
 fn selected_capacities_apply_before_submission_and_during_decoding() {
     let profiles = profiles();
     let low = select(profiles, 0, true);

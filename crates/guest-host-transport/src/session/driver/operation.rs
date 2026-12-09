@@ -3,7 +3,7 @@ use super::Owner;
 use crate::session::{
     wire, BrokerSessionError, Reply, SessionPhase, StartError, StartOutcome, StartReply,
 };
-use crate::WorkerObservation;
+use crate::WorkerIdentityObservation;
 use lasper_guest_protocol::{
     ControlFrameHeader, MessageKind, PreparationControlKind, PreparationId,
 };
@@ -20,13 +20,13 @@ pub(super) struct StartPlan {
 }
 
 pub(super) enum CheckPurpose {
-    Recheck(Reply<WorkerObservation>),
+    Recheck(Reply<WorkerIdentityObservation>),
     Start(StartPlan),
 }
 
 pub(super) enum Operation {
     Prepare {
-        reply: Reply<(PreparationId, WorkerObservation, crate::PreparedIo)>,
+        reply: Reply<(PreparationId, WorkerIdentityObservation, crate::PreparedIo)>,
         deadline: Instant,
     },
     Check {
@@ -125,7 +125,7 @@ impl Operation {
 impl Owner<'_> {
     pub(super) fn observed(
         &mut self,
-        observed: io::Result<WorkerObservation>,
+        observed: io::Result<WorkerIdentityObservation>,
     ) -> Result<(), BrokerSessionError> {
         // An identity error blocks Start. The control stream can still report
         // worker exit and descendant cleanup.
@@ -137,11 +137,13 @@ impl Owner<'_> {
             Err(error) => return self.invalidate_preparation(error.into()),
         };
         self.check_deadlines()?;
-        if self.phase() != SessionPhase::Prepared {
+        let phase = self.phase();
+        if !matches!(phase, SessionPhase::Preparing | SessionPhase::Prepared) {
             return Ok(());
         }
-        match self.operation.take() {
-            Some(Operation::Prepare { reply, .. }) => {
+        match (phase, self.operation.take()) {
+            (SessionPhase::Preparing, Some(Operation::Prepare { reply, .. })) => {
+                self.set_phase(SessionPhase::Prepared);
                 if reply
                     .send(Ok((
                         self.token.preparation_id(),
@@ -153,22 +155,28 @@ impl Owner<'_> {
                     self.abandon_start()?;
                 }
             }
-            Some(Operation::Check {
-                purpose: CheckPurpose::Recheck(reply),
-                ..
-            }) => {
+            (
+                SessionPhase::Prepared,
+                Some(Operation::Check {
+                    purpose: CheckPurpose::Recheck(reply),
+                    ..
+                }),
+            ) => {
                 let _ = reply.send(Ok(observed));
             }
-            Some(Operation::Check {
-                purpose: CheckPurpose::Start(start),
-                deadline,
-            }) => {
+            (
+                SessionPhase::Prepared,
+                Some(Operation::Check {
+                    purpose: CheckPurpose::Start(start),
+                    deadline,
+                }),
+            ) => {
                 if start.reply.is_closed() {
                     return Ok(());
                 }
                 self.operation = Some(Operation::ReadyToStart { start, deadline });
             }
-            operation => {
+            (_, operation) => {
                 self.operation = operation;
                 return Err(unexpected_reply());
             }
