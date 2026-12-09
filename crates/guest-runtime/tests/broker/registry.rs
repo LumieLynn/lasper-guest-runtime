@@ -15,6 +15,7 @@ fn guardian(number: u8, tree: Tree) -> Guardian {
                 launch: Launch::Started,
                 primary: None,
                 tree,
+                reason: None,
             },
             timeout: ExecutionTimeout::NotStarted,
         }),
@@ -48,6 +49,10 @@ fn list_keeps_active_records_then_the_last_64_reaped() {
         let mut child = guardian(number, Tree::Complete);
         child.execution.as_mut().unwrap().timeout =
             ExecutionTimeout::AfterMillis(u64::from(number) * 1_000);
+        if number == 67 {
+            child.execution.as_mut().unwrap().status.reason =
+                Some(lasper_guest_protocol::ExitReason::ExecutionTimedOut);
+        }
         registry.guardians.push(child);
         registry.remember_command(i32::from(number), preview());
         assert!(registry.reaped(i32::from(number)));
@@ -87,6 +92,14 @@ fn list_keeps_active_records_then_the_last_64_reaped() {
             .unwrap()
             .execution_timeout,
         ExecutionTimeout::AfterMillis(67_000)
+    );
+    assert_eq!(
+        registry
+            .inspect(PreparationId::new([67; 16]))
+            .unwrap()
+            .status
+            .reason,
+        Some(lasper_guest_protocol::ExitReason::ExecutionTimedOut)
     );
 }
 
@@ -135,6 +148,7 @@ fn guardian_decodes_status_before_execution_timeout() {
         launch: Launch::Preparing,
         primary: None,
         tree: Tree::Active,
+        reason: None,
     };
     let timeout = ExecutionTimeout::AfterMillis(180_500);
     let mut message = [0; 1 + STATUS_BYTES + EXECUTION_TIMEOUT_BYTES];
@@ -169,6 +183,7 @@ fn guardian_channel_is_advanced_only_when_its_poll_entry_is_ready() {
         launch: Launch::Preparing,
         primary: None,
         tree: Tree::Active,
+        reason: None,
     };
     let timeout = ExecutionTimeout::NotStarted;
     let message = ManagedStatus { status, timeout }.encode();
@@ -216,6 +231,7 @@ fn stop_state_survives_an_in_flight_active_report() {
             launch: Launch::Started,
             primary: None,
             tree: Tree::Active,
+            reason: None,
         },
         timeout: ExecutionTimeout::NotStarted,
     };

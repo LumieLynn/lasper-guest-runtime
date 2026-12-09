@@ -34,7 +34,7 @@ pub use lifecycle::{
 };
 pub use memory::{WORKER_MEMORY_BYTES, WORKER_STACK_BUDGET_BYTES};
 pub use prepare::{DecodedPrepare, PrepareBuffer, PrepareStorage, PrepareStorageError};
-pub use process::WorkerObservation;
+pub use process::WorkerProcessObservation;
 pub use status::{WorkerFailure, WorkerStage};
 pub use worker::WorkerBootstrap;
 

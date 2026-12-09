@@ -3,8 +3,8 @@
 use core::fmt::Write;
 use lasper_guest_protocol::{
     managed::{
-        response_header, CommandPreview, Inspection, Request, Status, COMMAND_PREVIEW_HEADER_BYTES,
-        EXECUTION_TIMEOUT_BYTES, REQUEST_BYTES, RESPONSE_HEADER_BYTES, STATUS_BYTES,
+        response_header, Inspection, Request, Status, REQUEST_BYTES, RESPONSE_HEADER_BYTES,
+        STATUS_BYTES,
     },
     BrokerId,
 };
@@ -202,19 +202,12 @@ impl Response {
         let Some(inspection) = inspection else {
             return Ok(Self::single(id, None));
         };
-        let command = inspection.command.unwrap_or_else(CommandPreview::empty);
-        let command_length = COMMAND_PREVIEW_HEADER_BYTES + command.as_bytes().len();
-        let response_length =
-            RESPONSE_HEADER_BYTES + STATUS_BYTES + command_length + EXECUTION_TIMEOUT_BYTES;
+        let response_length = RESPONSE_HEADER_BYTES + inspection.encoded_len();
         let mut bytes = Mapping::new(response_length)?;
         bytes.dont_fork()?;
-        let (header, records) = bytes.as_mut().split_at_mut(RESPONSE_HEADER_BYTES);
+        let (header, body) = bytes.as_mut().split_at_mut(RESPONSE_HEADER_BYTES);
         header.copy_from_slice(&response_header(id, 1));
-        let (status, details) = records.split_at_mut(STATUS_BYTES);
-        status.copy_from_slice(&inspection.status.encode());
-        let (command_bytes, timeout_bytes) = details.split_at_mut(command_length);
-        command.encode_into(command_bytes).ok_or(EFBIG)?;
-        timeout_bytes.copy_from_slice(&inspection.execution_timeout.encode());
+        inspection.encode_into(body).ok_or(EFBIG)?;
         Ok(Self::Mapped(bytes))
     }
 

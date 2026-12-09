@@ -129,8 +129,8 @@ fn wait_for_pidfd(pidfd: &OwnedFd) {
 
 fn wait_for(
     worker: &mut SessionGuardian<'_, '_>,
-    predicate: impl Fn(WorkerObservation) -> bool,
-) -> WorkerObservation {
+    predicate: impl Fn(WorkerProcessObservation) -> bool,
+) -> WorkerProcessObservation {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         let observation = worker.poll(now_ms()).unwrap().worker;
@@ -165,7 +165,7 @@ fn pipe_output(mut pipe: std::fs::File) -> Vec<u8> {
 fn finish(
     worker: &mut SessionGuardian<'_, '_>,
     request: &PrepareRequestFrame<'_>,
-) -> WorkerObservation {
+) -> WorkerProcessObservation {
     let deadline = Instant::now() + Duration::from_secs(4);
     if matches!(
         worker.phase(),

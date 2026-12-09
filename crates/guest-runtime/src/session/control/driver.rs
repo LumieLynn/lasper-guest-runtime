@@ -18,6 +18,7 @@ use super::super::{
     SessionGuardian, SessionPhase, SupervisorStatus,
 };
 use super::input::{Input, InputProgress};
+use super::report::ExecutionReports;
 use crate::linux::{self, PollFd};
 
 const MAX_EXIT_PAYLOAD_BYTES: usize = 4096;
@@ -106,6 +107,7 @@ impl ControlLoop<'_, '_> {
             {
                 self.fail(guardian, now, GuardianError::ControlExpired);
             }
+            let reports = ExecutionReports::new(&observation);
             let mut report_pending = false;
             let mut waiting_for_registration = false;
             if let Some(managed) = &mut managed {
@@ -117,8 +119,7 @@ impl ControlLoop<'_, '_> {
                 if supervisor_alive || registered {
                     match managed.publish(
                         self.context,
-                        self.preparation,
-                        observation,
+                        reports.managed_status(self.preparation),
                         guardian.execution_timeout(),
                     ) {
                         Ok(published) => report_pending = !published,
@@ -135,7 +136,7 @@ impl ControlLoop<'_, '_> {
                 && !report_pending
                 && self.context.connection().can_continue()
             {
-                match self.advance(guardian, observation, now, &mut budget) {
+                match self.advance(guardian, &reports, now, &mut budget) {
                     Ok(true) => return self.result(),
                     Ok(false) => {}
                     Err(error) => self.fail(guardian, now, error),
@@ -196,20 +197,20 @@ impl ControlLoop<'_, '_> {
                 Ok(observation) => {
                     let closed = observation.phase == SessionPhase::Closed;
                     if first_observation || closed {
-                        self.report_without_clock(guardian, observation, last_now);
-                        first_observation = false;
-                    }
-                    if closed {
-                        if let Some(managed) = &mut managed {
-                            let _ = managed.publish(
-                                self.context,
-                                self.preparation,
-                                observation,
-                                guardian.execution_timeout(),
-                            );
+                        let reports = ExecutionReports::new(&observation);
+                        self.report_without_clock(guardian, &reports, last_now);
+                        if closed {
+                            if let Some(managed) = &mut managed {
+                                let _ = managed.publish(
+                                    self.context,
+                                    reports.managed_status(self.preparation),
+                                    guardian.execution_timeout(),
+                                );
+                            }
+                            self.close_connection(guardian, last_now);
+                            return self.result();
                         }
-                        self.close_connection(guardian, last_now);
-                        return self.result();
+                        first_observation = false;
                     }
                 }
                 Err(_) => guardian.force_cleanup(CleanupReason::ClockFailed),
@@ -222,7 +223,7 @@ impl ControlLoop<'_, '_> {
     fn report_without_clock(
         &mut self,
         guardian: &mut SessionGuardian<'_, '_>,
-        observation: GuardianObservation,
+        reports: &ExecutionReports<'_>,
         last_now: u64,
     ) {
         if !self.context.connection().can_continue() {
@@ -232,7 +233,7 @@ impl ControlLoop<'_, '_> {
         // retries because no send deadline can be checked.
         for _ in 0..CLOCK_FAILURE_FLUSH_TURNS {
             let mut budget = IoBudget::new();
-            match self.advance(guardian, observation, last_now, &mut budget) {
+            match self.advance(guardian, reports, last_now, &mut budget) {
                 Ok(true) => return,
                 Ok(false) if !guardian.has_reply() => return,
                 Ok(false) if !budget.available() => continue,
@@ -278,7 +279,7 @@ impl ControlLoop<'_, '_> {
     fn advance(
         &mut self,
         guardian: &mut SessionGuardian<'_, '_>,
-        observation: GuardianObservation,
+        reports: &ExecutionReports<'_>,
         now: u64,
         budget: &mut IoBudget,
     ) -> Result<bool, GuardianError> {
@@ -287,7 +288,7 @@ impl ControlLoop<'_, '_> {
         // one I/O budget.
         loop {
             if !guardian.has_reply() {
-                self.queue_reply(guardian, observation, now)?;
+                self.queue_reply(guardian, reports, now)?;
             }
             match guardian.flush(now, budget)? {
                 Poll::Ready(kind) => {
@@ -296,7 +297,7 @@ impl ControlLoop<'_, '_> {
                         self.wire.disconnect();
                         return Ok(true);
                     }
-                    if observation.cleanup_reason.is_some() {
+                    if reports.observation.cleanup_reason.is_some() {
                         continue;
                     }
                     break;
@@ -348,19 +349,20 @@ impl ControlLoop<'_, '_> {
     fn queue_reply(
         &mut self,
         guardian: &mut SessionGuardian<'_, '_>,
-        observation: GuardianObservation,
+        reports: &ExecutionReports<'_>,
         now: u64,
     ) -> Result<(), GuardianError> {
+        let observation = reports.observation;
         if observation.phase == SessionPhase::Prepared {
             return guardian.queue_ready(now);
         }
-        let Some(reason) = observation.cleanup_reason else {
-            return Ok(());
-        };
         if guardian.completed_ready().is_none() {
-            return self.reject_prepare(guardian, reason, observation, now);
+            return match observation.cleanup_reason {
+                Some(reason) => self.reject_prepare(guardian, reason, observation, now),
+                None => Ok(()),
+            };
         }
-        let Some(report) = super::report::report(observation)? else {
+        let Some(report) = reports.exit_report()? else {
             return Ok(());
         };
         let final_report = report.is_final();
@@ -390,7 +392,7 @@ impl ControlLoop<'_, '_> {
         &mut self,
         guardian: &mut SessionGuardian<'_, '_>,
         reason: CleanupReason,
-        observation: GuardianObservation,
+        observation: &GuardianObservation,
         now: u64,
     ) -> Result<(), GuardianError> {
         if self.prepare_rejected {

@@ -9,7 +9,7 @@ use super::process::GuardianWorker;
 use super::reply::{Payload, PendingReply, ReplyKind};
 use super::{
     CleanupProgress, CleanupReason, ExecOutcome, GuardianError, SessionAction, SessionConnection,
-    SessionLifecycle, SessionPhase, StartDecision, WorkerBootstrap, WorkerObservation,
+    SessionLifecycle, SessionPhase, StartDecision, WorkerBootstrap, WorkerProcessObservation,
 };
 
 // Detached Start can outlive the host connection even without an execution timeout.
@@ -19,7 +19,7 @@ const DETACHED_EXEC_CONFIRMATION_MS: u64 = 5_000;
 pub struct GuardianObservation {
     pub phase: SessionPhase,
     pub cleanup_reason: Option<CleanupReason>,
-    pub worker: WorkerObservation,
+    pub worker: WorkerProcessObservation,
 }
 
 /// Applies lifecycle decisions to one assigned worker and its queued reply.

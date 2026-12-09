@@ -2,7 +2,7 @@ extern crate std;
 
 use super::*;
 use lasper_guest_protocol::managed::{
-    self, CommandPreview, ExecutionTimeout, Launch, Tree, COMMAND_PREVIEW_HEADER_BYTES,
+    self, CommandPreview, ExecutionTimeout, Inspection, Launch, Tree,
 };
 use std::{
     io::{Read, Write},
@@ -42,43 +42,48 @@ fn inspect_response_includes_timeout_after_command_preview() {
     let argv = lasper_guest_protocol::CommandArgv::new(&["/bin/sleep", "120"]).unwrap();
     let command = CommandPreview::from_argv(&argv).unwrap();
 
-    for (execution_timeout, launch) in [
-        (ExecutionTimeout::NotStarted, Launch::Preparing),
-        (ExecutionTimeout::Unbounded, Launch::Started),
-        (ExecutionTimeout::AfterMillis(180_500), Launch::Started),
+    for (execution_timeout, launch, tree, primary, reason) in [
+        (
+            ExecutionTimeout::NotStarted,
+            Launch::Preparing,
+            Tree::Active,
+            None,
+            None,
+        ),
+        (
+            ExecutionTimeout::Unbounded,
+            Launch::Started,
+            Tree::Stopping,
+            Some(lasper_guest_protocol::ExitStatus::Exited(0)),
+            Some(lasper_guest_protocol::ExitReason::WorkerExited),
+        ),
+        (
+            ExecutionTimeout::AfterMillis(180_500),
+            Launch::Started,
+            Tree::Stopping,
+            None,
+            Some(lasper_guest_protocol::ExitReason::ExecutionTimedOut),
+        ),
     ] {
         let status = Status {
             preparation,
             launch,
-            primary: None,
-            tree: Tree::Active,
+            primary,
+            tree,
+            reason,
         };
-        let response = Response::inspection(
-            broker,
-            Some(Inspection {
-                status,
-                command: Some(command),
-                execution_timeout,
-            }),
-        )
-        .unwrap();
+        let inspection = Inspection {
+            status,
+            command: Some(command),
+            execution_timeout,
+        };
+        let response = Response::inspection(broker, Some(inspection)).unwrap();
         let (header, records) = response.bytes().split_at(RESPONSE_HEADER_BYTES);
         assert_eq!(
             managed::decode_response_header(header.try_into().unwrap()),
             Some((broker, 1))
         );
-        let (encoded_status, details) = records.split_at(STATUS_BYTES);
-        assert_eq!(
-            Status::decode(encoded_status.try_into().unwrap()),
-            Some(status)
-        );
-        let command_length = COMMAND_PREVIEW_HEADER_BYTES + command.as_bytes().len();
-        let (encoded_command, encoded_timeout) = details.split_at(command_length);
-        assert_eq!(CommandPreview::decode(encoded_command), Some(command));
-        assert_eq!(
-            ExecutionTimeout::decode(encoded_timeout.try_into().unwrap()),
-            Some(execution_timeout)
-        );
+        assert_eq!(Inspection::decode(records), Some(inspection));
     }
 }
 

@@ -1,12 +1,7 @@
-use lasper_guest_protocol::{
-    managed::{CommandPreview, ExecutionTimeout, Launch, Status, Tree},
-    ExitStatus, PreparationId,
-};
+use lasper_guest_protocol::managed::{CommandPreview, ExecutionTimeout, Status};
 
 use super::super::broker_channel::{self, ManagedStatus};
-use super::super::{
-    ExecOutcome, GuardianContext, GuardianError, GuardianObservation, SessionPhase, WorkerExit,
-};
+use super::super::{GuardianContext, GuardianError};
 use crate::linux;
 use crate::linux::uapi::{errno::EAGAIN, socket::MSG_NOSIGNAL};
 
@@ -26,12 +21,11 @@ impl Managed {
     pub(super) fn publish(
         &mut self,
         context: &GuardianContext,
-        id: PreparationId,
-        observation: GuardianObservation,
+        status: Status,
         execution_timeout: ExecutionTimeout,
     ) -> Result<bool, GuardianError> {
         let report = ManagedStatus {
-            status: status(id, observation),
+            status,
             timeout: execution_timeout,
         };
         if self.last_report == Some(report) {
@@ -79,31 +73,5 @@ impl Managed {
         // The first report registers the execution. Wait for its acknowledgment
         // before sending updates.
         self.last_report.is_none() || context.registered()
-    }
-}
-
-fn status(preparation: PreparationId, observation: GuardianObservation) -> Status {
-    let launch = match observation.worker.exec {
-        Some(ExecOutcome::Started) => Launch::Started,
-        Some(ExecOutcome::Failed { errno }) => Launch::Failed(errno),
-        Some(ExecOutcome::Unknown) => Launch::Unknown,
-        None if observation.phase == SessionPhase::Starting => Launch::Starting,
-        None if observation.worker.start_requested => Launch::Unknown,
-        None => Launch::Preparing,
-    };
-    let primary = observation.worker.exit.map(|exit| match exit {
-        WorkerExit::Exited(code) => ExitStatus::Exited(code as u8),
-        WorkerExit::Signaled(signal) => ExitStatus::Signaled(signal as u8),
-    });
-    let tree = match observation.phase {
-        SessionPhase::Closed => Tree::Complete,
-        SessionPhase::Closing | SessionPhase::CleanupPending => Tree::Stopping,
-        _ => Tree::Active,
-    };
-    Status {
-        preparation,
-        launch,
-        primary,
-        tree,
     }
 }

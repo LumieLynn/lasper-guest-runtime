@@ -78,15 +78,30 @@ impl ExitReport {
         cleanup: CleanupStatus,
         reason: ExitReason,
     ) -> Result<Self, SessionPayloadError> {
+        let reason_matches_observation = match reason {
+            ExitReason::PreparationExpired
+            | ExitReason::WorkerPreparationFailed
+            | ExitReason::ReadyDeliveryFailed
+            | ExitReason::Cancelled
+            | ExitReason::LeaseExpired
+            | ExitReason::WorkerExitedBeforeStart => execution == ExecutionStatus::NotStarted,
+            ExitReason::WorkerExited => {
+                matches!(
+                    execution,
+                    ExecutionStatus::Started | ExecutionStatus::Unknown
+                ) && exit.is_some()
+            }
+            ExitReason::ExecFailed => matches!(execution, ExecutionStatus::Failed { .. }),
+            ExitReason::StartOutcomeUnknown => execution == ExecutionStatus::Unknown,
+            _ => true,
+        };
         if matches!(execution, ExecutionStatus::Failed { errno } if !(1..=4095).contains(&errno))
             || matches!(exit, Some(ExitStatus::Signaled(signal)) if !(1..=64).contains(&signal))
             || matches!(cleanup, CleanupStatus::Pending { errno: Some(errno) } if !(1..=4095).contains(&errno))
             || matches!(execution, ExecutionStatus::Starting)
                 && (exit.is_some() || cleanup == CleanupStatus::Complete)
             || cleanup == CleanupStatus::Complete && exit.is_none()
-            || reason == ExitReason::ExecFailed
-                && !matches!(execution, ExecutionStatus::Failed { .. })
-            || reason == ExitReason::StartOutcomeUnknown && execution != ExecutionStatus::Unknown
+            || !reason_matches_observation
         {
             return Err(SessionPayloadError::InvalidResponse);
         }

@@ -17,12 +17,63 @@ fn failed_launch_status_requires_a_positive_errno() {
         launch: Launch::Failed(2),
         primary: None,
         tree: Tree::Active,
+        reason: None,
     };
     assert_eq!(Status::decode(status.encode()), Some(status));
 
     for errno in [0_i32, -1] {
         let mut bytes = status.encode();
         bytes[17..21].copy_from_slice(&errno.to_le_bytes());
+        assert_eq!(Status::decode(bytes), None);
+    }
+}
+
+#[test]
+fn managed_status_preserves_every_exit_reason() {
+    use managed::{Launch, Status, Tree};
+
+    for reason in [
+        ExitReason::PreparationExpired,
+        ExitReason::WorkerPreparationFailed,
+        ExitReason::WorkerObservationFailed,
+        ExitReason::ClockFailed,
+        ExitReason::ReadyDeliveryFailed,
+        ExitReason::Cancelled,
+        ExitReason::LeaseExpired,
+        ExitReason::ClientClosed,
+        ExitReason::BrokerExited,
+        ExitReason::WorkerExitedBeforeStart,
+        ExitReason::WorkerExited,
+        ExitReason::ExecFailed,
+        ExitReason::StartOutcomeUnknown,
+        ExitReason::SupervisorStopped,
+        ExitReason::ExecutionTimedOut,
+    ] {
+        let status = Status {
+            preparation: PreparationId::new([2; 16]),
+            launch: Launch::Started,
+            primary: None,
+            tree: Tree::Complete,
+            reason: Some(reason),
+        };
+        assert_eq!(Status::decode(status.encode()), Some(status));
+    }
+
+    let status = Status {
+        preparation: PreparationId::new([3; 16]),
+        launch: Launch::Preparing,
+        primary: None,
+        tree: Tree::Active,
+        reason: None,
+    };
+    let mut bytes = status.encode();
+    assert_eq!(bytes[24], 0);
+    bytes[24] = 16;
+    assert_eq!(Status::decode(bytes), None);
+
+    for reserved in [25, 26] {
+        let mut bytes = status.encode();
+        bytes[reserved] = 1;
         assert_eq!(Status::decode(bytes), None);
     }
 }

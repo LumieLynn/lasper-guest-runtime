@@ -21,7 +21,7 @@ use super::worker::{encode_start, WorkerBootstrap, WorkerChannels, START_BYTES};
 use super::{GuardianError, WorkerExit};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WorkerObservation {
+pub struct WorkerProcessObservation {
     /// Account, credentials, argv and environment are prepared. Ready delivery
     /// and Start eligibility belong to SessionLifecycle.
     pub prepared: bool,
@@ -214,7 +214,7 @@ impl<'a> GuardianWorker<'a> {
 
     /// WNOWAIT leaves the primary waitable so cleanup can signal its process group.
     /// After detached exec, reap exited children while live descendants continue.
-    pub fn poll(&mut self, now_ms: u64) -> WorkerObservation {
+    pub fn poll(&mut self, now_ms: u64) -> WorkerProcessObservation {
         self.poll_status();
         if self.exit.is_none() && !self.children.worker_reaped() {
             match linux::observe_exit(self.pid) {
@@ -318,8 +318,8 @@ impl<'a> GuardianWorker<'a> {
         );
     }
 
-    pub fn observation(&self) -> WorkerObservation {
-        WorkerObservation {
+    pub fn observation(&self) -> WorkerProcessObservation {
+        WorkerProcessObservation {
             prepared: self.setup_ready(),
             start_requested: self.start.requested(),
             exec: self.exec,

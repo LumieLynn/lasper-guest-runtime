@@ -165,7 +165,7 @@ fn terminal(ready: &fixture::ReceivedReady) -> File {
 fn completed(
     worker: &mut SessionGuardian<'_, '_>,
     mut output_reader: File,
-) -> (WorkerObservation, String) {
+) -> (WorkerProcessObservation, String) {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut output = Vec::new();
     loop {

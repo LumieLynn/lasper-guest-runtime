@@ -57,6 +57,30 @@ fn exit_facts_preserve_exec_failures_and_descendant_cleanup() {
             CleanupStatus::Complete,
             ExitReason::ExecFailed,
         ),
+        (
+            ExecutionStatus::Started,
+            Some(ExitStatus::Exited(1)),
+            CleanupStatus::Complete,
+            ExitReason::WorkerExitedBeforeStart,
+        ),
+        (
+            ExecutionStatus::NotStarted,
+            Some(ExitStatus::Exited(1)),
+            CleanupStatus::Complete,
+            ExitReason::WorkerExited,
+        ),
+        (
+            ExecutionStatus::Unknown,
+            None,
+            CleanupStatus::InProgress,
+            ExitReason::WorkerExited,
+        ),
+        (
+            ExecutionStatus::Started,
+            Some(ExitStatus::Exited(1)),
+            CleanupStatus::Complete,
+            ExitReason::LeaseExpired,
+        ),
     ] {
         assert_eq!(
             ExitReport::new(execution, exit, cleanup, reason),
@@ -198,14 +222,14 @@ fn ordinary_exit_preserves_known_status_without_requiring_exec_confirmation() {
         Some(ExitStatus::Exited(0))
     );
     assert_eq!(report(CleanupStatus::InProgress).command_exit(), None);
-    for reason in [
-        ExitReason::Cancelled,
-        ExitReason::ExecutionTimedOut,
-        ExitReason::ClockFailed,
+    for (execution, reason) in [
+        (ExecutionStatus::NotStarted, ExitReason::Cancelled),
+        (ExecutionStatus::Started, ExitReason::ExecutionTimedOut),
+        (ExecutionStatus::Started, ExitReason::ClockFailed),
     ] {
         assert_eq!(
             ExitReport::new(
-                ExecutionStatus::Started,
+                execution,
                 Some(ExitStatus::Exited(0)),
                 CleanupStatus::Complete,
                 reason
