@@ -43,28 +43,35 @@ impl RootfsAccess {
         let mut how: libc::open_how = unsafe { std::mem::zeroed() };
         how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
         how.resolve = libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS;
-        // SAFETY: path and how remain valid for the syscall; root owns the directory FD.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                self.root.as_raw_fd(),
-                path.as_ptr(),
-                &how,
-                std::mem::size_of::<libc::open_how>(),
-            )
-        };
-        if fd >= 0 {
-            // SAFETY: openat2 returned a new descriptor with no other owner.
-            return Ok(Some(unsafe { File::from_raw_fd(fd as libc::c_int) }));
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::ENOENT) | Some(libc::ENOTDIR) => Ok(None),
-            Some(libc::ENOSYS) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "rootfs inspection requires Linux openat2 support",
-            )),
-            _ => Err(error),
+        // A concurrent rename or mount change can invalidate a scoped `..` lookup.
+        let mut retries = 2;
+        loop {
+            // SAFETY: path and how remain valid for the syscall; root owns the directory FD.
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    self.root.as_raw_fd(),
+                    path.as_ptr(),
+                    &how,
+                    std::mem::size_of::<libc::open_how>(),
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: openat2 returned a new descriptor with no other owner.
+                return Ok(Some(unsafe { File::from_raw_fd(fd as libc::c_int) }));
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EAGAIN) if retries > 0 => retries -= 1,
+                Some(libc::ENOENT) | Some(libc::ENOTDIR) => return Ok(None),
+                Some(libc::ENOSYS) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "rootfs inspection requires Linux openat2 support",
+                    ));
+                }
+                _ => return Err(error),
+            }
         }
     }
 }
