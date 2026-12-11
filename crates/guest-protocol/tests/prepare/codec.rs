@@ -57,7 +57,9 @@ fn prepare_payload_preserves_command_argument_boundaries() {
     let request = terminal_request();
     let mut payload = std::vec![0; crate::MAX_CONTROL_PAYLOAD_BYTES as usize];
 
-    let length = request.encode_payload(&mut payload).unwrap();
+    let length = crate::protocol_profiles()[0]
+        .encode_prepare(&request, &mut payload)
+        .unwrap();
     let decoded = decode_payload(&payload[..length]).unwrap();
 
     assert_eq!(decoded.user(), request.user());
@@ -85,9 +87,11 @@ fn piped_request_has_no_terminal_size() {
     .unwrap();
     let mut payload = [0; 512];
 
-    let length = request.encode_payload(&mut payload).unwrap();
+    let length = crate::protocol_profiles()[0]
+        .encode_prepare(&request, &mut payload)
+        .unwrap();
     let decoded = decode_payload(&payload[..length]).unwrap();
-    assert_eq!(decoded.user(), "root");
+    assert_eq!(decoded.user(), Some("root"));
     assert_eq!(decoded.execution(), ExecutionKind::Piped);
     assert_eq!(decoded.initial_size(), None);
     assert!(matches!(decoded.process(), GuestProcess::Command(_)));
@@ -110,7 +114,7 @@ fn terminal_prepare_frame_round_trips_request_response_and_descriptor_order() {
     assert_eq!(request_header.kind(), MessageKind::PrepareRequest);
     assert_eq!(request_header.request_id(), 41);
     assert_eq!(request_header.descriptor_count(), 0);
-    assert_eq!(decoded_request.request().user(), "alice");
+    assert_eq!(decoded_request.request().user(), Some("alice"));
 
     let ready = PrepareReady::new(
         PreparationId::new([0x5a; PREPARATION_ID_BYTES]),
@@ -439,6 +443,27 @@ fn prepare_decode_rejects_zero_terminal_dimensions() {
         decode_payload(invalid_size),
         Err(PayloadCodecError::InvalidRequest)
     ));
+}
+
+#[test]
+fn only_managed_login_omits_the_account() {
+    let size = TerminalSize::new(80, 24).unwrap();
+    let request = PrepareRequest::managed_login(ProcessEnvironment::empty(), size).unwrap();
+    let mut bytes = [0; 256];
+    let length = crate::protocol_profiles()[0]
+        .encode_prepare(&request, &mut bytes)
+        .unwrap();
+    let login = br#"{"execution":"terminal","process":"managed_login","environment":[],"initial_size":{"cols":80,"rows":24}}"#;
+    assert_eq!(&bytes[..length], login);
+    assert_eq!(decode_payload(login).unwrap().user(), None);
+    for invalid in [
+        &br#"{"user":"root","execution":"terminal","process":"managed_login","environment":[],"initial_size":{"cols":80,"rows":24}}"#[..],
+        &br#"{"execution":"piped","process":"managed_login","environment":[]}"#[..],
+        &br#"{"execution":"piped","process":"login_shell","environment":[]}"#[..],
+        &br#"{"execution":"piped","process":{"command":["/bin/true"]},"environment":[]}"#[..],
+    ] {
+        assert!(matches!(decode_payload(invalid), Err(PayloadCodecError::InvalidRequest)));
+    }
 }
 
 #[test]

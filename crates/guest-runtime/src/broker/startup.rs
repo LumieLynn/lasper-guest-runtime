@@ -15,6 +15,7 @@ pub(crate) const STARTUP_TIMEOUT_MS: u64 = 5_000;
 /// survive inherited-FD pruning. Handoff consumes the two startup channels and
 /// retains the parent pidfd for the broker's event loop.
 pub(crate) struct Startup {
+    pub(crate) booted: bool,
     /// The broker writes byte 1 after binding the listener, then closes this pipe.
     pub(crate) ready: Descriptor,
     /// The wrapper sends a native-endian i32 errno on exec failure. Successful

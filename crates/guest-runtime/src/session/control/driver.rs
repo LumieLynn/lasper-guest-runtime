@@ -1,15 +1,14 @@
 use core::task::Poll;
-use lasper_guest_protocol::managed::CommandPreview;
 use lasper_guest_protocol::{
-    ErrorFrame, ExitFrame, ExitReport, GuestErrorCode, GuestOperation, GuestProcess, PreparationId,
-    PrepareRequestFrame, CONTROL_FRAME_HEADER_BYTES,
+    CleanupStatus, ErrorFrame, ExitFrame, ExitReport, GuestErrorCode, GuestOperation, GuestProcess,
+    PreparationId, PrepareRequestFrame, WireSessionPhase, CONTROL_FRAME_HEADER_BYTES,
 };
 
 use crate::linux::uapi::{
-    errno::EINTR,
+    errno::{EAGAIN, ECONNRESET, EINTR, EPIPE},
     poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP},
 };
-use crate::transport::{IoBudget, IO_BYTES_PER_TURN};
+use crate::transport::{IoBudget, TransportError, IO_BYTES_PER_TURN};
 
 use super::super::error::SystemResultExt;
 use super::super::reply::{Payload, ReplyKind};
@@ -18,10 +17,12 @@ use super::super::{
     SessionGuardian, SessionPhase, SupervisorStatus,
 };
 use super::input::{Input, InputProgress};
+use super::managed::Managed;
 use super::report::ExecutionReports;
 use crate::linux::{self, PollFd};
 
 const MAX_EXIT_PAYLOAD_BYTES: usize = 4096;
+const LOGIN_SLAVE_REOPEN_POLL_MS: u64 = 100;
 // Allow enough nonblocking turns for a maximum-size reply and exit report.
 const CLOCK_FAILURE_FLUSH_TURNS: usize =
     2 * (MAX_EXIT_PAYLOAD_BYTES + CONTROL_FRAME_HEADER_BYTES).div_ceil(IO_BYTES_PER_TURN);
@@ -36,8 +37,16 @@ struct ControlLoop<'context, 'request> {
     wire: lasper_guest_protocol::WireSessionState,
     sending_reply: Option<(u64, GuestOperation, lasper_guest_protocol::WireReply)>,
     reported: Option<ExitReport>,
+    terminal_drain: TerminalDrain,
     prepare_rejected: bool,
     failure: Option<GuardianError>,
+}
+
+#[derive(Clone, Copy)]
+enum TerminalDrain {
+    Attached,
+    Draining { retry_at: Option<u64> },
+    Unavailable,
 }
 
 pub(super) fn run<'request>(
@@ -55,6 +64,7 @@ pub(super) fn run<'request>(
         wire,
         sending_reply: None,
         reported: None,
+        terminal_drain: TerminalDrain::Attached,
         prepare_rejected: false,
         failure: None,
     }
@@ -68,17 +78,7 @@ impl ControlLoop<'_, '_> {
         mut clock: impl FnMut() -> Result<u64, i32>,
     ) -> Result<(), GuardianError> {
         let mut last_now = self.context.hello_completed_at_ms();
-        let mut managed = if guardian.detached() {
-            let command = match self.request.request().process() {
-                GuestProcess::Command(argv) => Some(
-                    CommandPreview::from_argv(argv).map_err(|_| GuardianError::InvalidStatus)?,
-                ),
-                GuestProcess::LoginShell => None,
-            };
-            Some(super::managed::Managed::new(command))
-        } else {
-            None
-        };
+        let mut managed = Managed::for_prepare(self.request.request())?;
         loop {
             let now = match clock().context("read guardian session clock") {
                 Ok(now) => now,
@@ -88,10 +88,10 @@ impl ControlLoop<'_, '_> {
             };
             last_now = now;
             let supervisor_alive = self.supervise(guardian, now);
-            if !self.context.connection().can_continue() {
-                self.wire.disconnect();
-                self.input.take();
-                guardian.connection_closed(now, SessionConnection::Client);
+            if !self.context.connection().can_continue()
+                && self.wire.phase() != WireSessionPhase::ConnectionClosed
+            {
+                self.close_connection(guardian, now);
             }
             let observation = match guardian.poll(now) {
                 Ok(observation) => observation,
@@ -119,7 +119,8 @@ impl ControlLoop<'_, '_> {
                 if supervisor_alive || registered {
                     match managed.publish(
                         self.context,
-                        reports.managed_status(self.preparation),
+                        &reports,
+                        self.preparation,
                         guardian.execution_timeout(),
                     ) {
                         Ok(published) => report_pending = !published,
@@ -139,6 +140,11 @@ impl ControlLoop<'_, '_> {
                 match self.advance(guardian, &reports, now, &mut budget) {
                     Ok(true) => return self.result(),
                     Ok(false) => {}
+                    // The peer can close between POLLOUT and sendmsg, or
+                    // reset the stream while a reply is still pending.
+                    Err(GuardianError::Control(TransportError::Syscall(EPIPE | ECONNRESET))) => {
+                        self.close_connection(guardian, now);
+                    }
                     Err(error) => self.fail(guardian, now, error),
                 }
             }
@@ -157,6 +163,13 @@ impl ControlLoop<'_, '_> {
                 && managed
                     .as_ref()
                     .is_some_and(|managed| managed.can_publish(self.context));
+            // A reply write may have discovered the disconnect in this turn.
+            // Take over before sleeping, even if no child event is pending.
+            if !self.context.connection().can_continue() {
+                if let Some(master) = guardian.login_terminal() {
+                    self.drain_terminal(master, now);
+                }
+            }
             if let Err(error) = self.wait(
                 guardian,
                 observation.phase,
@@ -168,6 +181,29 @@ impl ControlLoop<'_, '_> {
                 self.fail(guardian, now, error);
             }
         }
+    }
+
+    fn drain_terminal(&mut self, terminal: &linux::Descriptor, now: u64) {
+        match self.terminal_drain {
+            TerminalDrain::Attached => {
+                // The exported master shares file status flags with this copy.
+                // Restore nonblocking I/O once the guardian takes over reading.
+                if let Err(error) = terminal.nonblocking().context("take over login terminal") {
+                    self.failure.get_or_insert(error);
+                    self.terminal_drain = TerminalDrain::Unavailable;
+                    return;
+                }
+            }
+            TerminalDrain::Draining { retry_at } if retry_at.is_some_and(|at| now < at) => return,
+            TerminalDrain::Unavailable => return,
+            TerminalDrain::Draining { .. } => {}
+        }
+        // One read per turn leaves time for broker requests and child reaping.
+        let retry_at = match terminal.read(&mut [0; 4096]) {
+            Ok(1..) | Err(EAGAIN) => None,
+            _ => Some(now.saturating_add(LOGIN_SLAVE_REOPEN_POLL_MS)),
+        };
+        self.terminal_drain = TerminalDrain::Draining { retry_at };
     }
 
     fn input_deadline(&self, guardian: &SessionGuardian<'_, '_>) -> Option<u64> {
@@ -185,7 +221,7 @@ impl ControlLoop<'_, '_> {
         guardian: &mut SessionGuardian<'_, '_>,
         last_now: u64,
         error: GuardianError,
-        mut managed: Option<&mut super::managed::Managed>,
+        mut managed: Option<&mut Managed>,
     ) -> Result<(), GuardianError> {
         // Clock failure makes grace and reply deadlines unusable. Force cleanup
         // and allow a bounded exit-report attempt without reading another command.
@@ -203,7 +239,8 @@ impl ControlLoop<'_, '_> {
                             if let Some(managed) = &mut managed {
                                 let _ = managed.publish(
                                     self.context,
-                                    reports.managed_status(self.preparation),
+                                    &reports,
+                                    self.preparation,
                                     guardian.execution_timeout(),
                                 );
                             }
@@ -266,9 +303,13 @@ impl ControlLoop<'_, '_> {
     }
 
     fn close_connection(&mut self, guardian: &mut SessionGuardian<'_, '_>, now: u64) {
+        let connection = self.context.connection();
+        if connection.can_continue() {
+            connection.poison();
+        }
         self.wire.disconnect();
-        self.context.connection().poison();
         self.input.take();
+        self.sending_reply.take();
         guardian.connection_closed(now, SessionConnection::Client);
     }
 
@@ -283,21 +324,27 @@ impl ControlLoop<'_, '_> {
         now: u64,
         budget: &mut IoBudget,
     ) -> Result<bool, GuardianError> {
-        // The send loop runs before command dispatch, so Close's reply is queued
-        // for the next turn. That turn sends it before the cleanup report under
-        // one I/O budget.
+        let report = if guardian.completed_ready().is_none() {
+            None
+        } else if matches!(self.request.request().process(), GuestProcess::ManagedLogin) {
+            reports.login_exit_report()?
+        } else {
+            reports.exit_report()?
+        };
+        // Send any queued command reply before reporting exit. A launcher can
+        // exit before StartAccepted is sent, with no child event left to wake us.
         loop {
             if !guardian.has_reply() {
-                self.queue_reply(guardian, reports, now)?;
+                self.queue_reply(guardian, reports.observation, report, now)?;
             }
             match guardian.flush(now, budget)? {
                 Poll::Ready(kind) => {
                     self.reply_sent(kind)?;
-                    if kind == (ReplyKind::Exit { final_report: true }) {
+                    if kind == ReplyKind::Exit(CleanupStatus::Complete) {
                         self.wire.disconnect();
                         return Ok(true);
                     }
-                    if reports.observation.cleanup_reason.is_some() {
+                    if report.is_some() {
                         continue;
                     }
                     break;
@@ -339,9 +386,7 @@ impl ControlLoop<'_, '_> {
                 Some((id, operation, reply)) => self.wire.reply(id, operation, reply),
                 None => Ok(()), // An unregistered request was rejected without changing the session.
             },
-            ReplyKind::Exit { final_report } => {
-                self.wire.exit(self.request.request_id(), final_report)
-            }
+            ReplyKind::Exit(cleanup) => self.wire.exit(self.request.request_id(), cleanup),
         }
         .map_err(|_| GuardianError::InvalidStatus)
     }
@@ -349,10 +394,10 @@ impl ControlLoop<'_, '_> {
     fn queue_reply(
         &mut self,
         guardian: &mut SessionGuardian<'_, '_>,
-        reports: &ExecutionReports<'_>,
+        observation: &GuardianObservation,
+        report: Option<ExitReport>,
         now: u64,
     ) -> Result<(), GuardianError> {
-        let observation = reports.observation;
         if observation.phase == SessionPhase::Prepared {
             return guardian.queue_ready(now);
         }
@@ -362,10 +407,9 @@ impl ControlLoop<'_, '_> {
                 None => Ok(()),
             };
         }
-        let Some(report) = reports.exit_report()? else {
+        let Some(report) = report else {
             return Ok(());
         };
-        let final_report = report.is_final();
         if self.reported == Some(report) {
             return Ok(());
         }
@@ -383,7 +427,7 @@ impl ControlLoop<'_, '_> {
                 .encode_exit(&exit, bytes)
                 .map_err(GuardianError::SessionFrame)
         })?;
-        guardian.queue_reply(ReplyKind::Exit { final_report }, now, payload)?;
+        guardian.queue_reply(ReplyKind::Exit(report.cleanup()), now, payload)?;
         self.reported = Some(report);
         Ok(())
     }
@@ -455,6 +499,17 @@ impl ControlLoop<'_, '_> {
         let [control, broker, signals] = self.context.poll_descriptors();
         let [status, pidfd] = guardian.poll_descriptors();
         let connected = self.context.connection().can_continue();
+        let (terminal, retry) = match self.terminal_drain {
+            // HUP stays ready while the slave is closed. Disarm the master
+            // until the retry deadline so login's reopen does not spin the loop.
+            TerminalDrain::Draining { retry_at: Some(at) } if now < at => (-1, Some(at)),
+            TerminalDrain::Draining { .. } => (
+                guardian.login_terminal().map_or(-1, linux::Descriptor::raw),
+                None,
+            ),
+            TerminalDrain::Attached | TerminalDrain::Unavailable => (-1, None),
+        };
+        let deadline = [deadline, retry].into_iter().flatten().min();
         let mut descriptors = [
             PollFd::new(if connected { control } else { -1 }),
             PollFd::new(if supervisor_alive || broker_writable {
@@ -465,6 +520,7 @@ impl ControlLoop<'_, '_> {
             PollFd::new(if supervisor_alive { signals } else { -1 }),
             PollFd::new(status),
             PollFd::new(pidfd),
+            PollFd::new(terminal),
         ];
         descriptors[1].events = (if supervisor_alive { POLLIN } else { 0 })
             | (if broker_writable { POLLOUT } else { 0 });

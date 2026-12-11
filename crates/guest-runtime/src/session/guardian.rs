@@ -71,8 +71,12 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
         })
     }
 
-    pub(super) fn detached(&self) -> bool {
-        self.worker.detached()
+    pub(super) fn managed(&self) -> bool {
+        self.worker.managed()
+    }
+
+    pub(super) fn login_terminal(&self) -> Option<&crate::linux::Descriptor> {
+        self.worker.login_terminal()
     }
 
     pub const fn pid(&self) -> i32 {
@@ -103,7 +107,7 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
             | SessionPhase::DeliveringReady
             | SessionPhase::AwaitingStart => Some(self.session.deadline_ms()),
             SessionPhase::Starting => self.exec_confirmation_deadline_ms,
-            SessionPhase::Running if self.detached() => self.worker.next_child_poll_ms(),
+            SessionPhase::Running if self.managed() => self.worker.next_child_poll_ms(),
             SessionPhase::Closing | SessionPhase::CleanupPending => {
                 self.worker.next_child_poll_ms()
             }
@@ -181,22 +185,20 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
             _ if worker.error.is_some() => {
                 self.session.fail(CleanupReason::WorkerObservationFailed)
             }
-            (SessionPhase::Starting, Some(outcome))
-                if self.worker.detached() || worker.exit.is_none() =>
-            {
+            (SessionPhase::Starting, Some(outcome)) if self.managed() || worker.exit.is_none() => {
                 self.session
                     .exec_outcome(outcome)
                     .map_err(GuardianError::Lifecycle)?
             }
             _ if worker.exit.is_some()
-                && !(self.worker.detached() && self.phase() == SessionPhase::Running) =>
+                && !(self.managed() && self.phase() == SessionPhase::Running) =>
             {
                 self.session.worker_exited()
             }
             _ => SessionAction::Noop,
         };
         self.perform(action, now_ms);
-        if self.worker.detached()
+        if self.managed()
             && self.phase() == SessionPhase::Running
             && worker.cleanup == CleanupProgress::Complete
         {
@@ -359,7 +361,7 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
     /// owner through Pending cleanup and releases it when poll reports Closed.
     pub fn connection_closed(&mut self, now_ms: u64, connection: SessionConnection) {
         let survives_disconnect = connection == SessionConnection::Client
-            && self.worker.detached()
+            && self.managed()
             && matches!(self.phase(), SessionPhase::Starting | SessionPhase::Running);
         if !survives_disconnect {
             let action = self.session.connection_closed(connection);
@@ -421,7 +423,7 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
             return Err(error);
         }
         self.execution_deadline_ms = execution_deadline_ms;
-        if self.detached() {
+        if self.managed() {
             self.exec_confirmation_deadline_ms =
                 Some(now_ms.saturating_add(DETACHED_EXEC_CONFIRMATION_MS));
         }

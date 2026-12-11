@@ -218,7 +218,8 @@ fn hello_only() {
     let mut payload = vec![0; header.payload_bytes() as usize];
     guardian.control.read_exact(&mut payload).unwrap();
     let response = lasper_guest_protocol::HelloResponse::decode_payload(&payload).unwrap();
-    let local = lasper_guest_protocol::HelloOffer::local(ControlLimits::CURRENT);
+    let local = lasper_guest_protocol::HelloOffer::local(ControlLimits::CURRENT)
+        .with_extension_negotiation();
     assert_eq!(response.offer(), local);
     let host = HelloRequest::new(FeatureSet::WORKER_PIDFD, ControlLimits::CURRENT).unwrap();
     assert_eq!(
@@ -234,7 +235,8 @@ fn hello_only() {
 fn incompatible_offer() {
     let mut guardian = spawn("hello-invalid");
     guardian.release();
-    let local = lasper_guest_protocol::HelloOffer::local(ControlLimits::CURRENT);
+    let local = lasper_guest_protocol::HelloOffer::local(ControlLimits::CURRENT)
+        .with_extension_negotiation();
     let request = HelloRequest::from_offer(
         lasper_guest_protocol::HelloOffer {
             protocols: lasper_guest_protocol::ProtocolRange {
@@ -334,6 +336,7 @@ fn invalid_offer_rejection() {
         assert_eq!(
             rejected_offer.offer,
             lasper_guest_protocol::HelloOffer::local(ControlLimits::CURRENT)
+                .with_extension_negotiation()
         );
         rejected(&mut guardian, "InvalidOffer", 65);
         assert_eq!(guardian.control.read(&mut [0]).unwrap(), 0);

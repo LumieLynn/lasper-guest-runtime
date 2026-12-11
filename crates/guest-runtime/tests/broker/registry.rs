@@ -1,6 +1,7 @@
 use super::*;
 use lasper_guest_protocol::managed::{
-    ExecutionTimeout, Launch, COMMAND_PREVIEW_BYTES, EXECUTION_TIMEOUT_BYTES, STATUS_BYTES,
+    ExecutionTimeout, Launch, ManagedKind, COMMAND_PREVIEW_BYTES, EXECUTION_TIMEOUT_BYTES,
+    STATUS_BYTES,
 };
 
 fn guardian(number: u8, tree: Tree) -> Guardian {
@@ -12,6 +13,7 @@ fn guardian(number: u8, tree: Tree) -> Guardian {
         execution: Some(ManagedStatus {
             status: Status {
                 preparation: PreparationId::new([number; 16]),
+                kind: ManagedKind::DetachedCommand,
                 launch: Launch::Started,
                 primary: None,
                 tree,
@@ -19,7 +21,7 @@ fn guardian(number: u8, tree: Tree) -> Guardian {
             },
             timeout: ExecutionTimeout::NotStarted,
         }),
-        command_received: true,
+        command_received: false,
         stop_pending: false,
         registration_pending: false,
     }
@@ -40,10 +42,11 @@ fn list_keeps_active_records_then_the_last_64_reaped() {
         registry
             .inspect(PreparationId::new([1; 16]))
             .unwrap()
-            .command
-            .unwrap()
-            .as_bytes(),
-        b"/bin/true"
+            .details,
+        InspectionDetails::DetachedCommand {
+            command: Some(preview()),
+            execution_timeout: ExecutionTimeout::NotStarted,
+        }
     );
     for number in 2..=67 {
         let mut child = guardian(number, Tree::Complete);
@@ -67,31 +70,26 @@ fn list_keeps_active_records_then_the_last_64_reaped() {
     }
     assert_eq!(list.next(), None);
     assert_eq!(registry.inspect(PreparationId::new([3; 16])), None);
-    assert_eq!(registry.commands.len(), RETAINED + 1);
+    assert_eq!(registry.commands.0.len(), RETAINED + 1);
     assert_eq!(
         registry
             .inspect(PreparationId::new([1; 16]))
             .unwrap()
-            .command
-            .unwrap()
-            .as_bytes(),
-        b"/bin/true"
+            .details,
+        InspectionDetails::DetachedCommand {
+            command: Some(preview()),
+            execution_timeout: ExecutionTimeout::NotStarted,
+        }
     );
     assert_eq!(
         registry
             .inspect(PreparationId::new([67; 16]))
             .unwrap()
-            .command
-            .unwrap()
-            .as_bytes(),
-        b"/bin/true"
-    );
-    assert_eq!(
-        registry
-            .inspect(PreparationId::new([67; 16]))
-            .unwrap()
-            .execution_timeout,
-        ExecutionTimeout::AfterMillis(67_000)
+            .details,
+        InspectionDetails::DetachedCommand {
+            command: Some(preview()),
+            execution_timeout: ExecutionTimeout::AfterMillis(67_000),
+        }
     );
     assert_eq!(
         registry
@@ -118,21 +116,51 @@ fn ordinary_execution_retains_status_without_command_storage() {
     registry.guardians.push(guardian(1, Tree::Complete));
 
     assert!(registry.reaped(1));
-    assert!(registry.commands.is_empty());
+    assert!(registry.commands.0.is_empty());
     assert_eq!(
         registry
             .inspect(PreparationId::new([1; 16]))
             .unwrap()
-            .command,
-        None
+            .details,
+        InspectionDetails::DetachedCommand {
+            command: None,
+            execution_timeout: ExecutionTimeout::NotStarted,
+        }
     );
+}
+
+#[test]
+fn reaping_retains_login_status_until_the_slot_is_reused() {
+    let (broker, guardian_socket) = crate::linux::seqpacket_pair().unwrap();
+    broker.nonblocking().unwrap();
+    let mut child = guardian(1, Tree::Complete);
+    child.channel = Some(broker);
+    let mut execution = child.execution.take().unwrap();
+    execution.status.kind = ManagedKind::LoginSession;
+
+    guardian_socket.write_all(&execution.encode()).unwrap();
+    drop(guardian_socket);
+
+    let mut registry = Registry::new();
+    registry.guardians.reserve_capacity(1).unwrap();
+    registry.guardians.push(child);
+    assert!(registry.reaped(1));
+    assert!(registry.commands.0.is_empty());
     assert_eq!(
         registry
-            .inspect(PreparationId::new([1; 16]))
+            .inspect(execution.status.preparation)
             .unwrap()
-            .execution_timeout,
-        ExecutionTimeout::NotStarted
+            .details,
+        InspectionDetails::LoginSession
     );
+
+    for number in 2..=RETAINED + 1 {
+        let number = u8::try_from(number).unwrap();
+        registry.guardians.push(guardian(number, Tree::Complete));
+        assert!(registry.reaped(i32::from(number)));
+    }
+    assert_eq!(registry.inspect(execution.status.preparation), None);
+    assert!(registry.commands.0.is_empty());
 }
 
 #[test]
@@ -145,6 +173,7 @@ fn guardian_decodes_status_before_execution_timeout() {
 
     let status = Status {
         preparation: PreparationId::new([1; 16]),
+        kind: ManagedKind::DetachedCommand,
         launch: Launch::Preparing,
         primary: None,
         tree: Tree::Active,
@@ -180,6 +209,7 @@ fn guardian_channel_is_advanced_only_when_its_poll_entry_is_ready() {
 
     let status = Status {
         preparation: PreparationId::new([1; 16]),
+        kind: ManagedKind::DetachedCommand,
         launch: Launch::Preparing,
         primary: None,
         tree: Tree::Active,
@@ -228,6 +258,7 @@ fn stop_state_survives_an_in_flight_active_report() {
     let stale = ManagedStatus {
         status: Status {
             preparation,
+            kind: ManagedKind::DetachedCommand,
             launch: Launch::Started,
             primary: None,
             tree: Tree::Active,

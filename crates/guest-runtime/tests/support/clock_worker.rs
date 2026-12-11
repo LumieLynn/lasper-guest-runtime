@@ -9,6 +9,13 @@ pub(in crate::session) fn prepared(worker: WorkerBootstrap<'_>) -> ! {
     hold()
 }
 
+pub(in crate::session) fn idle_terminal(worker: WorkerBootstrap<'_>) -> ! {
+    let mut packet = [0; lasper_guest_protocol::MAX_IDENTITY_MESSAGE_BYTES];
+    // Simulate the status pipe closing on exec, with the PTY slave still open.
+    drop(worker.await_start(None, &mut packet));
+    hold()
+}
+
 fn hold() -> ! {
     loop {
         let _ = linux::poll(&mut [], Some(10));

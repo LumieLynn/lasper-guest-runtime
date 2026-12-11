@@ -30,7 +30,7 @@ fn exited_before_ready(context: GuardianContext) -> i32 {
     let run = || -> Result<(), GuardianError> {
         let mut wire =
             lasper_guest_protocol::WireSessionState::after_hello(context.hello_request_id());
-        let storage = prepare::receive(&context, &mut wire)?;
+        let storage = prepare::receive(&context, &mut wire)?.expect("base Prepare");
         let request = storage
             .request_with(context.negotiated_protocol())
             .map_err(GuardianError::PrepareStorage)?;

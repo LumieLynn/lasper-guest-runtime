@@ -1,31 +1,47 @@
-use lasper_guest_protocol::managed::{CommandPreview, ExecutionTimeout, Status};
+use lasper_guest_protocol::managed::{CommandPreview, ExecutionTimeout, ManagedKind};
+use lasper_guest_protocol::{GuestProcess, PreparationId, PrepareRequest};
 
 use super::super::broker_channel::{self, ManagedStatus};
 use super::super::{GuardianContext, GuardianError};
+use super::report::ExecutionReports;
 use crate::linux;
 use crate::linux::uapi::{errno::EAGAIN, socket::MSG_NOSIGNAL};
 
 pub(super) struct Managed {
+    kind: ManagedKind,
     pending_command: Option<CommandPreview>,
     last_report: Option<ManagedStatus>,
 }
 
 impl Managed {
-    pub(super) fn new(command: Option<CommandPreview>) -> Self {
-        Self {
-            pending_command: command,
-            last_report: None,
+    pub(super) fn for_prepare(request: &PrepareRequest<'_>) -> Result<Option<Self>, GuardianError> {
+        if !request.is_managed() {
+            return Ok(None);
         }
+        let (kind, pending_command) = match request.process() {
+            GuestProcess::Command(argv) => (
+                ManagedKind::DetachedCommand,
+                Some(CommandPreview::from_argv(argv).map_err(|_| GuardianError::InvalidStatus)?),
+            ),
+            GuestProcess::ManagedLogin => (ManagedKind::LoginSession, None),
+            GuestProcess::LoginShell => return Err(GuardianError::InvalidStatus),
+        };
+        Ok(Some(Self {
+            kind,
+            pending_command,
+            last_report: None,
+        }))
     }
 
     pub(super) fn publish(
         &mut self,
         context: &GuardianContext,
-        status: Status,
+        reports: &ExecutionReports<'_>,
+        preparation: PreparationId,
         execution_timeout: ExecutionTimeout,
     ) -> Result<bool, GuardianError> {
         let report = ManagedStatus {
-            status,
+            status: reports.managed_status(preparation, self.kind),
             timeout: execution_timeout,
         };
         if self.last_report == Some(report) {
@@ -37,20 +53,15 @@ impl Managed {
         let [_, fd, _] = context.poll_descriptors();
         if let Some(command) = &self.pending_command {
             let mut message = [0; broker_channel::COMMAND_PACKET_BYTES];
-            message[0] = broker_channel::COMMAND;
-            let length = command
-                .encode_into(&mut message[1..])
+            let length = broker_channel::encode_command(command, &mut message)
                 .ok_or(GuardianError::InvalidStatus)?;
-            match linux::result_or_errno(crate::socket::send(
-                fd,
-                &message[..length + 1],
-                MSG_NOSIGNAL,
-            )) {
+            match linux::result_or_errno(crate::socket::send(fd, &message[..length], MSG_NOSIGNAL))
+            {
                 Ok(_) => self.pending_command = None,
                 Err(EAGAIN) => return Ok(false),
                 Err(errno) => {
                     return Err(GuardianError::System {
-                        operation: "report managed command",
+                        operation: "report managed command preview",
                         errno,
                     });
                 }

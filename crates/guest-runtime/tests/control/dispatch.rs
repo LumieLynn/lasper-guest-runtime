@@ -17,7 +17,7 @@ use std::{io::Read, os::fd::AsRawFd, time::Duration};
 fn expired_at_dispatch(context: GuardianContext) -> i32 {
     let run = || -> Result<(), GuardianError> {
         let mut wire = WireSessionState::after_hello(context.hello_request_id());
-        let storage = prepare::receive(&context, &mut wire)?;
+        let storage = prepare::receive(&context, &mut wire)?.expect("base Prepare");
         let request = storage
             .request_with(context.negotiated_protocol())
             .map_err(GuardianError::PrepareStorage)?;

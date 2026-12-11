@@ -8,7 +8,7 @@ fn control_session_requires_exactly_one_bounded_hello() {
     let mut host = ControlConnectionState::host();
     let mut guest = ControlConnectionState::guest();
     let prepare = crate::ControlFrameHeader::new_with_version(
-        crate::ProtocolVersion { major: 1, minor: 0 },
+        crate::ProtocolVersion { major: 1, minor: 1 },
         MessageKind::PrepareRequest,
         1,
         0,

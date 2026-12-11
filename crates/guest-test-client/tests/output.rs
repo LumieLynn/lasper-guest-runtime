@@ -70,16 +70,19 @@ fn execution_inspect_keeps_primary_exit_and_live_tree_visible() {
         &ExecutionInspection {
             summary: ExecutionSummary {
                 id,
+                kind: ManagedKind::DetachedCommand,
                 launch: Launch::Started,
                 tree: Tree::Active,
                 primary: Some(ExitStatus::Exited(7)),
                 reason: None,
             },
-            command: Some(CommandPreview {
-                arguments: ["/bin/sh", "-c", "echo hello"].map(String::from).into(),
-                truncated: false,
-            }),
-            execution_timeout: ExecutionTimeout::After(Duration::from_secs(180)),
+            details: ExecutionDetails::DetachedCommand {
+                command: Some(CommandPreview {
+                    arguments: ["/bin/sh", "-c", "echo hello"].map(String::from).into(),
+                    truncated: false,
+                }),
+                execution_timeout: ExecutionTimeout::After(Duration::from_secs(180)),
+            },
         },
     )
     .unwrap();
@@ -105,16 +108,19 @@ fn execution_inspect_escapes_arguments_and_marks_a_truncated_preview() {
         &ExecutionInspection {
             summary: ExecutionSummary {
                 id: execution_id(),
+                kind: ManagedKind::DetachedCommand,
                 launch: Launch::Started,
                 tree: Tree::Active,
                 primary: None,
                 reason: None,
             },
-            command: Some(CommandPreview {
-                arguments: ["/bin/echo", "line\nbreak", "雪"].map(String::from).into(),
-                truncated: true,
-            }),
-            execution_timeout: ExecutionTimeout::Unbounded,
+            details: ExecutionDetails::DetachedCommand {
+                command: Some(CommandPreview {
+                    arguments: ["/bin/echo", "line\nbreak", "雪"].map(String::from).into(),
+                    truncated: true,
+                }),
+                execution_timeout: ExecutionTimeout::Unbounded,
+            },
         },
     )
     .unwrap();
@@ -127,6 +133,7 @@ fn execution_inspect_escapes_arguments_and_marks_a_truncated_preview() {
 fn execution_inspect_marks_not_started_timeout_and_list_hides_timeout() {
     let summary = ExecutionSummary {
         id: execution_id(),
+        kind: ManagedKind::DetachedCommand,
         launch: Launch::Preparing,
         tree: Tree::Active,
         primary: None,
@@ -137,8 +144,10 @@ fn execution_inspect_marks_not_started_timeout_and_list_hides_timeout() {
         &mut bytes,
         &ExecutionInspection {
             summary,
-            command: None,
-            execution_timeout: ExecutionTimeout::NotStarted,
+            details: ExecutionDetails::DetachedCommand {
+                command: None,
+                execution_timeout: ExecutionTimeout::NotStarted,
+            },
         },
     )
     .unwrap();
@@ -173,13 +182,16 @@ fn execution_inspect_displays_the_recorded_exit_reason() {
         &ExecutionInspection {
             summary: ExecutionSummary {
                 id,
+                kind: ManagedKind::DetachedCommand,
                 launch: Launch::Started,
                 tree: Tree::Complete,
                 primary: Some(ExitStatus::Signaled(9)),
                 reason: Some(ExitReason::ExecutionTimedOut),
             },
-            command: None,
-            execution_timeout: ExecutionTimeout::After(Duration::from_secs(5)),
+            details: ExecutionDetails::DetachedCommand {
+                command: None,
+                execution_timeout: ExecutionTimeout::After(Duration::from_secs(5)),
+            },
         },
     )
     .unwrap();
@@ -192,6 +204,38 @@ fn execution_inspect_displays_the_recorded_exit_reason() {
             "Launch",
             "Process tree",
             "Primary process",
+            "Exit reason"
+        )
+    );
+}
+
+#[test]
+fn login_inspect_shows_the_launcher_independently_of_the_tree() {
+    let id = execution_id();
+    let mut bytes = Vec::new();
+    execution_inspection(
+        &mut bytes,
+        &ExecutionInspection {
+            summary: ExecutionSummary {
+                id,
+                kind: ManagedKind::LoginSession,
+                launch: Launch::Started,
+                tree: Tree::Active,
+                primary: Some(ExitStatus::Exited(7)),
+                reason: None,
+            },
+            details: ExecutionDetails::LoginSession,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        format!(
+            "Login session {id}\n  {:<17}  Started\n  {:<17}  Active\n  {:<17}  Exited with code 7\n  {:<17}  Not recorded\n",
+            "Launch",
+            "Process tree",
+            "Login launcher",
             "Exit reason"
         )
     );

@@ -45,7 +45,7 @@ fn run(context: GuardianContext, scenario: Scenario) -> i32 {
     let run = || -> Result<(), GuardianError> {
         let mut wire =
             lasper_guest_protocol::WireSessionState::after_hello(context.hello_request_id());
-        let storage = prepare::receive(&context, &mut wire)?;
+        let storage = prepare::receive(&context, &mut wire)?.expect("base Prepare");
         let request = storage
             .request_with(context.negotiated_protocol())
             .map_err(GuardianError::PrepareStorage)?;
@@ -86,6 +86,7 @@ fn run(context: GuardianContext, scenario: Scenario) -> i32 {
             wire,
             sending_reply: None,
             reported: None,
+            terminal_drain: TerminalDrain::Attached,
             prepare_rejected: false,
             failure: None,
         };
@@ -276,7 +277,7 @@ fn queue_recheck_reply(
         // queued frame larger than the socket's send buffer.
         bytes[length..].fill(b' ');
         let header = ControlFrameHeader::new_with_version(
-            lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
+            header.protocol_version(),
             header.kind(),
             header.request_id(),
             capacity as u32,

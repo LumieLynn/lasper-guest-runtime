@@ -274,9 +274,11 @@ fn established_stream_with_negotiated_limits(
         .unwrap()
         .next_inbound(response)
         .unwrap();
+    let mut offer = lasper_guest_protocol::HelloOffer::local(limits.get());
+    offer.protocols.max_minor = 0;
     let (_, protocol) = HelloResponse::accept(
         HelloRequest::new(FeatureSet::EMPTY, limits.get()).unwrap(),
-        lasper_guest_protocol::HelloOffer::local(limits.get()),
+        offer,
         BrokerId::new([1; 16]),
     )
     .unwrap();

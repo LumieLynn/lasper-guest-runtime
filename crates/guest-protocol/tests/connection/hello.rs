@@ -35,7 +35,7 @@ fn hello_request_round_trips_as_bounded_json() {
     let length = request.encode_payload(&mut payload).unwrap();
     assert_eq!(
         &payload[..length],
-        br#"{"offer":{"protocols":{"major":1,"min_minor":0,"max_minor":0},"supported_features":3,"limits":{"max_control_frame_bytes":1048576,"max_descriptors":4}},"required_features":3}"#
+        br#"{"offer":{"protocols":{"major":1,"min_minor":0,"max_minor":1},"supported_features":7,"limits":{"max_control_frame_bytes":1048576,"max_descriptors":4}},"required_features":3}"#
     );
     let decoded = HelloRequest::decode_payload(&payload[..length]).unwrap();
 
@@ -84,8 +84,8 @@ fn hello_buffer_fits_maximum_response_fields() {
 
 #[test]
 fn hello_buffer_fits_maximum_request_fields() {
-    let request =
-        HelloRequest::from_offer(maximum_offer(), FeatureSet::from_bits(u64::MAX)).unwrap();
+    let offer = maximum_offer();
+    let request = HelloRequest::from_offer(offer, offer.base_features()).unwrap();
     let mut payload = [0; HELLO_PAYLOAD_BUFFER_BYTES];
 
     let length = request.encode_payload(&mut payload).unwrap();

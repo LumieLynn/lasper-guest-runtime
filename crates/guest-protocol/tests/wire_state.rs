@@ -1,6 +1,6 @@
 use lasper_guest_protocol::{
-    GuestOperation as Op, WireReply as Reply, WireSessionError as Error, WireSessionPhase as Phase,
-    WireSessionState as State,
+    CleanupStatus, GuestOperation as Op, WireReply as Reply, WireSessionError as Error,
+    WireSessionPhase as Phase, WireSessionState as State,
 };
 
 fn preparing() -> State {
@@ -37,7 +37,7 @@ fn fixtures() -> Vec<(State, u64, &'static [Op])> {
     let mut closing = pending;
     closing.request(4, Op::Cancel).unwrap();
     let mut exited = start;
-    exited.exit(2, false).unwrap();
+    exited.exit(2, CleanupStatus::InProgress).unwrap();
     let mut closed = exited;
     closed.disconnect();
     vec![
@@ -173,7 +173,7 @@ fn rejected_cleanup_preserves_inflight_replies_in_either_order() {
 fn rejected_cleanup_cannot_undo_an_exit() {
     let mut state = starting();
     state.request(4, Op::Close).unwrap();
-    state.exit(2, true).unwrap();
+    state.exit(2, CleanupStatus::Complete).unwrap();
     state.reply(4, Op::Close, Reply::Rejected).unwrap();
     state.reply(3, Op::Start, Reply::StartAccepted).unwrap();
     assert_eq!(state.phase(), Phase::ExitReceived);
@@ -199,7 +199,7 @@ fn cleanup_and_inflight_responses_can_arrive_in_either_order() {
                 state.reply(id, op, reply).unwrap();
                 assert_eq!(state.phase(), Phase::Closing);
             }
-            state.exit(2, true).unwrap();
+            state.exit(2, CleanupStatus::Complete).unwrap();
         }
     }
 }
@@ -208,7 +208,7 @@ fn cleanup_and_inflight_responses_can_arrive_in_either_order() {
 fn exit_can_overtake_responses_but_cannot_reopen_the_session() {
     let mut state = starting();
     state.request(4, Op::Close).unwrap();
-    state.exit(2, false).unwrap();
+    state.exit(2, CleanupStatus::InProgress).unwrap();
     state.reply(3, Op::Start, Reply::StartAccepted).unwrap();
     state.reply(4, Op::Close, Reply::CleanupRequested).unwrap();
     assert_eq!(state.phase(), Phase::ExitReceived);
@@ -216,9 +216,31 @@ fn exit_can_overtake_responses_but_cannot_reopen_the_session() {
         state.request(5, Op::Start),
         Err(Error::InvalidState { .. })
     ));
-    state.exit(2, false).unwrap();
-    state.exit(2, true).unwrap();
-    assert_eq!(state.exit(2, true), Err(Error::UnexpectedReply));
+    state.exit(2, CleanupStatus::InProgress).unwrap();
+    state.exit(2, CleanupStatus::Complete).unwrap();
+    assert_eq!(
+        state.exit(2, CleanupStatus::Complete),
+        Err(Error::UnexpectedReply)
+    );
+}
+
+#[test]
+fn draining_allows_one_cleanup_request_even_if_the_exit_overtakes_close() {
+    for close_first in [false, true] {
+        let mut state = starting();
+        state.reply(3, Op::Start, Reply::StartAccepted).unwrap();
+        if close_first {
+            state.request(4, Op::Close).unwrap();
+        }
+        state.exit(2, CleanupStatus::Draining).unwrap();
+        if !close_first {
+            state.request(4, Op::Close).unwrap();
+        }
+        assert!(state.request(5, Op::Close).is_err());
+        state.reply(4, Op::Close, Reply::CleanupRequested).unwrap();
+        assert!(state.request(6, Op::Close).is_err());
+        state.exit(2, CleanupStatus::Complete).unwrap();
+    }
 }
 
 #[test]
@@ -236,13 +258,16 @@ fn exit_is_bound_to_prepare_and_requires_ready() {
         );
         let mut next = state;
         assert_eq!(
-            next.exit(2, false).is_ok(),
+            next.exit(2, CleanupStatus::InProgress).is_ok(),
             permitted,
             "{:?}",
             state.phase()
         );
         let mut next = state;
-        assert_eq!(next.exit(99, true), Err(Error::UnexpectedReply));
+        assert_eq!(
+            next.exit(99, CleanupStatus::Complete),
+            Err(Error::UnexpectedReply)
+        );
     }
 }
 
@@ -253,13 +278,13 @@ fn disconnect_ends_every_phase_without_claiming_cleanup() {
         assert_eq!(state.phase(), Phase::ConnectionClosed);
         assert!(state.request(100, Op::Prepare).is_err());
         assert!(state.reply(2, Op::Prepare, Reply::Ready).is_err());
-        assert!(state.exit(2, true).is_err());
+        assert!(state.exit(2, CleanupStatus::Complete).is_err());
     }
 }
 
 #[test]
 fn exit_during_a_partial_send_keeps_the_reserved_response_without_reopening() {
-    for final_report in [false, true] {
+    for cleanup in [CleanupStatus::InProgress, CleanupStatus::Complete] {
         for op in [
             Op::KeepPrepared,
             Op::Recheck,
@@ -271,7 +296,7 @@ fn exit_during_a_partial_send_keeps_the_reserved_response_without_reopening() {
             state.queue_request(3, op).unwrap();
             assert_eq!(state.phase(), Phase::ReadyReceived);
             assert!(state.queue_request(4, Op::Close).is_err());
-            state.exit(2, final_report).unwrap();
+            state.exit(2, cleanup).unwrap();
             state.request_sent().unwrap();
             let reply = match op {
                 Op::KeepPrepared | Op::Recheck => Reply::Prepared,
@@ -281,10 +306,13 @@ fn exit_during_a_partial_send_keeps_the_reserved_response_without_reopening() {
             };
             state.reply(3, op, reply).unwrap();
             assert_eq!(state.phase(), Phase::ExitReceived);
-            if final_report {
-                assert_eq!(state.exit(2, true), Err(Error::UnexpectedReply));
+            if cleanup == CleanupStatus::Complete {
+                assert_eq!(
+                    state.exit(2, CleanupStatus::Complete),
+                    Err(Error::UnexpectedReply)
+                );
             } else {
-                state.exit(2, true).unwrap();
+                state.exit(2, CleanupStatus::Complete).unwrap();
             }
         }
     }

@@ -1,12 +1,11 @@
 use super::control::{unexpected_reply, CleanupRequest, ExpectedReply, Outbound, RequestPurpose};
 use super::Owner;
 use crate::session::{
-    wire, BrokerSessionError, Reply, SessionPhase, StartError, StartOutcome, StartReply,
+    wire, BrokerSessionError, PreparedSession, Reply, SessionPhase, StartError, StartOutcome,
+    StartReply,
 };
 use crate::WorkerIdentityObservation;
-use lasper_guest_protocol::{
-    ControlFrameHeader, MessageKind, PreparationControlKind, PreparationId,
-};
+use lasper_guest_protocol::{ControlFrameHeader, MessageKind, PreparationControlKind};
 use std::future::pending;
 use std::io;
 use std::sync::Arc;
@@ -26,7 +25,7 @@ pub(super) enum CheckPurpose {
 
 pub(super) enum Operation {
     Prepare {
-        reply: Reply<(PreparationId, WorkerIdentityObservation, crate::PreparedIo)>,
+        reply: Reply<PreparedSession>,
         deadline: Instant,
     },
     Check {
@@ -145,11 +144,12 @@ impl Owner<'_> {
             (SessionPhase::Preparing, Some(Operation::Prepare { reply, .. })) => {
                 self.set_phase(SessionPhase::Prepared);
                 if reply
-                    .send(Ok((
-                        self.token.preparation_id(),
-                        observed,
-                        self.worker.take_io(),
-                    )))
+                    .send(Ok(PreparedSession {
+                        preparation: self.token.preparation_id(),
+                        observation: observed,
+                        io: self.worker.take_io(),
+                        launcher_exit: self.launcher_exit.clone(),
+                    }))
                     .is_err()
                 {
                     self.abandon_start()?;
@@ -290,7 +290,7 @@ impl Owner<'_> {
     }
 
     pub(super) fn abandon_start(&mut self) -> Result<(), BrokerSessionError> {
-        if self.request.request().execution() == lasper_guest_protocol::ExecutionKind::Detached {
+        if self.request.request().is_managed() {
             self.start_result_abandoned = true;
             return Ok(());
         }

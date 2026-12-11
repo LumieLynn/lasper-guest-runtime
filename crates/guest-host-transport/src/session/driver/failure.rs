@@ -95,13 +95,9 @@ impl Owner<'_> {
         submission: &mut StartSubmission,
     ) -> Result<bool, BrokerSessionError> {
         if frame.header().kind() == MessageKind::Exit {
-            let report = self.decode_exit(frame)?;
-            let final_report = report.is_final();
-            self.wire_state
-                .exit(self.request.request_id(), final_report)
-                .map_err(crate::session::wire::sequence)?;
+            let report = self.observe_exit(frame)?;
             *exit = Some(report);
-            return Ok(final_report);
+            return Ok(report.is_final());
         }
         let reply = if retired
             .is_some_and(|reply| reply.header().request_id() == frame.header().request_id())

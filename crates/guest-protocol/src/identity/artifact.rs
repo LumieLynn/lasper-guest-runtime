@@ -173,5 +173,5 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 }
 
 #[cfg(test)]
-#[path = "../tests/identity/artifact.rs"]
+#[path = "../../tests/identity/artifact.rs"]
 mod tests;

@@ -277,6 +277,14 @@ pub(crate) fn pid() -> i32 {
     unsafe { syscall1(nr::GETPID, 0) as i32 }
 }
 
+pub(crate) fn effective_uid() -> u32 {
+    unsafe { syscall1(nr::GETEUID, 0) as u32 }
+}
+
+pub(crate) fn effective_gid() -> u32 {
+    unsafe { syscall1(nr::GETEGID, 0) as u32 }
+}
+
 pub(crate) fn tid() -> i32 {
     unsafe { syscall1(nr::GETTID, 0) as i32 }
 }

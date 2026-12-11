@@ -1,6 +1,6 @@
 use lasper_guest_protocol::{
     BrokerId, ControlFrameHeader, ControlLimits, FeatureSet, HelloRequest, HelloResponse,
-    MessageKind, CONTROL_FRAME_HEADER_BYTES,
+    MessageKind, ProtocolRange, ProtocolVersion, CONTROL_FRAME_HEADER_BYTES,
 };
 use lasper_guest_runtime::transport::{GuestControlStream, GuestReceivedFrame, TransportError};
 use std::io::{Read, Write};
@@ -38,14 +38,16 @@ pub fn established(limits: ControlLimits) -> (GuestControlStream, UnixStream) {
 }
 
 pub fn header(kind: MessageKind, payload_bytes: usize, fds: u16) -> ControlFrameHeader {
-    ControlFrameHeader::new_with_version(
-        lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
-        kind,
-        17,
-        payload_bytes as u32,
-        fds,
-    )
-    .unwrap()
+    let version = match kind {
+        MessageKind::HelloRequest | MessageKind::HelloResponse | MessageKind::HelloRejected => {
+            ProtocolVersion::BOOTSTRAP
+        }
+        _ => ProtocolVersion {
+            major: ProtocolRange::CURRENT.major,
+            minor: ProtocolRange::CURRENT.max_minor,
+        },
+    };
+    ControlFrameHeader::new_with_version(version, kind, 17, payload_bytes as u32, fds).unwrap()
 }
 
 pub fn receive<'a>(

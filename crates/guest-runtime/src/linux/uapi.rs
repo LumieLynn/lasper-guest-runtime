@@ -20,6 +20,7 @@ pub(crate) mod errno {
     pub(crate) const EMFILE: i32 = 24;
     pub(crate) const EFBIG: i32 = 27;
     pub(crate) const EPIPE: i32 = 32;
+    pub(crate) const ECONNRESET: i32 = 104;
     #[cfg(feature = "network-ipv4")]
     pub(crate) const EADDRNOTAVAIL: i32 = 99;
     #[cfg(feature = "network-ipv4")]
@@ -168,6 +169,8 @@ pub(crate) mod nr {
     pub(crate) const RT_SIGPROCMASK: usize = 14;
     pub(crate) const IOCTL: usize = 16;
     pub(crate) const GETPID: usize = 39;
+    pub(crate) const GETEUID: usize = 107;
+    pub(crate) const GETEGID: usize = 108;
     #[cfg(feature = "network-ipv4")]
     pub(crate) const UNAME: usize = 63;
     #[cfg(feature = "network-ipv4")]
@@ -267,6 +270,8 @@ pub(crate) mod nr {
     pub(crate) const SETGROUPS: usize = 159;
     pub(crate) const PRCTL: usize = 167;
     pub(crate) const GETPID: usize = 172;
+    pub(crate) const GETEUID: usize = 175;
+    pub(crate) const GETEGID: usize = 177;
     #[cfg(feature = "network-ipv4")]
     pub(crate) const UNAME: usize = 160;
     #[cfg(feature = "network-ipv4")]

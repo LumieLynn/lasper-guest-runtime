@@ -1,4 +1,4 @@
-//! Challenge and account metadata exchanged with a prepared worker over its
+//! Challenge and identity metadata exchanged with a prepared worker over its
 //! dedicated socket. Payload correlation does not replace the host's kernel
 //! credential and machine-membership checks.
 
@@ -6,8 +6,9 @@ use heapless::String;
 use serde::{Deserialize, Serialize};
 
 use crate::json::{decode_bounded_json, encode_bounded_json};
-use crate::prepare::PrepareRequest;
-use crate::{PayloadCodecError, PreparationId, MAX_GUEST_USER_NAME_BYTES};
+use crate::{
+    GuestProcess, PayloadCodecError, PreparationId, PrepareRequest, MAX_GUEST_USER_NAME_BYTES,
+};
 
 pub const IDENTITY_CHALLENGE_BYTES: usize = 32;
 pub const MAX_IDENTITY_MESSAGE_BYTES: usize = 64 * 1024;
@@ -39,11 +40,11 @@ impl IdentityChallenge {
         &self.nonce
     }
 
-    pub(crate) fn encode_packet(self, output: &mut [u8]) -> Result<usize, IdentityChannelError> {
+    pub(super) fn encode_packet(self, output: &mut [u8]) -> Result<usize, IdentityChannelError> {
         encode_packet(&self, output)
     }
 
-    pub(crate) fn decode_packet(bytes: &[u8]) -> Result<Self, IdentityChannelError> {
+    pub(super) fn decode_packet(bytes: &[u8]) -> Result<Self, IdentityChannelError> {
         let wire: WireIdentityChallenge = decode_packet(bytes)?;
         Ok(Self::new(wire.preparation_id, wire.nonce))
     }
@@ -54,13 +55,19 @@ impl IdentityChallenge {
 ///
 /// Decoding checks the pending request and challenge. The guest helper remains
 /// responsible for resolving the requested account to UID and GID.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestIdentityReply {
     preparation_id: PreparationId,
     challenge: [u8; IDENTITY_CHALLENGE_BYTES],
-    guest_user: String<MAX_GUEST_USER_NAME_BYTES>,
+    identity: WorkerIdentity,
     guest_uid: u32,
     guest_gid: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum WorkerIdentity {
+    GuestUser(String<MAX_GUEST_USER_NAME_BYTES>),
+    LoginLauncher,
 }
 
 impl GuestIdentityReply {
@@ -71,20 +78,47 @@ impl GuestIdentityReply {
         guest_uid: u32,
         guest_gid: u32,
     ) -> Result<Self, IdentityChannelError> {
-        if guest_user != request.user() {
+        if request.user() != Some(guest_user) {
             return Err(IdentityChannelError::UserMismatch);
         }
-        let mut bounded_user = String::new();
-        bounded_user
-            .push_str(guest_user)
-            .map_err(|_| IdentityChannelError::Payload(PayloadCodecError::InvalidRequest))?;
-        Ok(Self {
-            preparation_id: challenge.preparation_id(),
-            challenge: *challenge.nonce(),
-            guest_user: bounded_user,
+        Ok(Self::with_identity(
+            challenge,
+            WorkerIdentity::GuestUser(bounded_name(guest_user)?),
             guest_uid,
             guest_gid,
-        })
+        ))
+    }
+
+    /// Reports the root worker before login asks for an account.
+    pub fn login_launcher(
+        challenge: IdentityChallenge,
+        request: &PrepareRequest<'_>,
+        guest_gid: u32,
+    ) -> Result<Self, IdentityChannelError> {
+        if !matches!(request.process(), GuestProcess::ManagedLogin) {
+            return Err(IdentityChannelError::UserMismatch);
+        }
+        Ok(Self::with_identity(
+            challenge,
+            WorkerIdentity::LoginLauncher,
+            0,
+            guest_gid,
+        ))
+    }
+
+    fn with_identity(
+        challenge: IdentityChallenge,
+        identity: WorkerIdentity,
+        guest_uid: u32,
+        guest_gid: u32,
+    ) -> Self {
+        Self {
+            preparation_id: challenge.preparation_id(),
+            challenge: *challenge.nonce(),
+            identity,
+            guest_uid,
+            guest_gid,
+        }
     }
 
     pub const fn preparation_id(&self) -> PreparationId {
@@ -95,8 +129,15 @@ impl GuestIdentityReply {
         &self.challenge
     }
 
-    pub fn guest_user(&self) -> &str {
-        self.guest_user.as_str()
+    pub fn guest_user(&self) -> Option<&str> {
+        match &self.identity {
+            WorkerIdentity::GuestUser(user) => Some(user.as_str()),
+            WorkerIdentity::LoginLauncher => None,
+        }
+    }
+
+    pub const fn is_login_launcher(&self) -> bool {
+        matches!(self.identity, WorkerIdentity::LoginLauncher)
     }
 
     pub const fn guest_uid(&self) -> u32 {
@@ -107,11 +148,32 @@ impl GuestIdentityReply {
         self.guest_gid
     }
 
-    pub(crate) fn encode_packet(&self, output: &mut [u8]) -> Result<usize, IdentityChannelError> {
-        encode_packet(self, output)
+    pub(super) fn encode_packet(&self, output: &mut [u8]) -> Result<usize, IdentityChannelError> {
+        #[derive(Serialize)]
+        struct Reply<'a> {
+            preparation_id: PreparationId,
+            challenge: &'a [u8; IDENTITY_CHALLENGE_BYTES],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            guest_user: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            login_launcher: Option<bool>,
+            guest_uid: u32,
+            guest_gid: u32,
+        }
+        encode_packet(
+            &Reply {
+                preparation_id: self.preparation_id,
+                challenge: &self.challenge,
+                guest_user: self.guest_user(),
+                login_launcher: self.is_login_launcher().then_some(true),
+                guest_uid: self.guest_uid,
+                guest_gid: self.guest_gid,
+            },
+            output,
+        )
     }
 
-    pub(crate) fn decode_for(
+    pub(super) fn decode_for(
         bytes: &[u8],
         challenge: IdentityChallenge,
         request: &PrepareRequest<'_>,
@@ -133,7 +195,8 @@ struct WireIdentityChallenge {
 struct WireGuestIdentityReply {
     preparation_id: PreparationId,
     challenge: [u8; IDENTITY_CHALLENGE_BYTES],
-    guest_user: String<MAX_GUEST_USER_NAME_BYTES>,
+    guest_user: Option<String<MAX_GUEST_USER_NAME_BYTES>>,
+    login_launcher: Option<bool>,
     guest_uid: u32,
     guest_gid: u32,
 }
@@ -148,14 +211,25 @@ impl WireGuestIdentityReply {
         {
             return Err(IdentityChannelError::ChallengeMismatch);
         }
-        GuestIdentityReply::new(
-            challenge,
-            request,
-            self.guest_user.as_str(),
-            self.guest_uid,
-            self.guest_gid,
-        )
+        match (self.guest_user, self.login_launcher) {
+            (Some(user), None) => GuestIdentityReply::new(
+                challenge,
+                request,
+                user.as_str(),
+                self.guest_uid,
+                self.guest_gid,
+            ),
+            (None, Some(true)) if self.guest_uid == 0 => {
+                GuestIdentityReply::login_launcher(challenge, request, self.guest_gid)
+            }
+            _ => Err(IdentityChannelError::UserMismatch),
+        }
     }
+}
+
+fn bounded_name(name: &str) -> Result<String<MAX_GUEST_USER_NAME_BYTES>, IdentityChannelError> {
+    String::try_from(name)
+        .map_err(|_| IdentityChannelError::Payload(PayloadCodecError::InvalidRequest))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,5 +252,5 @@ fn decode_packet<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Iden
 }
 
 #[cfg(test)]
-#[path = "../tests/identity/channel.rs"]
+#[path = "../../tests/identity/channel.rs"]
 mod tests;

@@ -6,8 +6,8 @@
 use crate::linux::uapi::errno::EIO;
 use core::marker::PhantomData;
 use lasper_guest_protocol::{
-    ExecutionKind, PreparationId, PrepareReady, PrepareRequestFrame, SessionPayloadError,
-    StartRequest,
+    ExecutionKind, GuestProcess, PreparationId, PrepareReady, PrepareRequestFrame,
+    SessionPayloadError, StartRequest,
 };
 
 use super::children::{Children, CleanupProgress};
@@ -114,6 +114,12 @@ impl<'a> GuardianWorker<'a> {
                     .initial_size()
                     .ok_or(GuardianError::NotPrepared)?;
                 let terminal = Terminal::new(size).context("create worker terminal")?;
+                if matches!(request.request().process(), GuestProcess::ManagedLogin) {
+                    terminal
+                        .master
+                        .nonblocking()
+                        .context("configure login terminal master")?;
+                }
                 (
                     Some(terminal.master),
                     None,
@@ -200,8 +206,12 @@ impl<'a> GuardianWorker<'a> {
         })
     }
 
-    pub(super) fn detached(&self) -> bool {
-        self.request.request().execution() == ExecutionKind::Detached
+    pub(super) fn managed(&self) -> bool {
+        self.request.request().is_managed()
+    }
+
+    fn managed_login(&self) -> bool {
+        matches!(self.request.request().process(), GuestProcess::ManagedLogin)
     }
 
     pub const fn pid(&self) -> i32 {
@@ -232,17 +242,17 @@ impl<'a> GuardianWorker<'a> {
             self.poll_status();
         }
         self.update_exec_observation();
-        let running_detached = self.detached() && self.exec == Some(ExecOutcome::Started);
+        let running_managed = self.managed() && self.exec == Some(ExecOutcome::Started);
         if self.error.is_some()
             || self.status.failure().is_some()
-            || (self.exit.is_some() && !running_detached)
+            || (self.exit.is_some() && !running_managed)
         {
             self.begin_cleanup(now_ms);
         }
-        if running_detached {
+        if running_managed {
             if let Err(errno) = self.children.reap_exits(now_ms) {
                 self.record_error(GuardianError::System {
-                    operation: "reap detached command descendants",
+                    operation: "reap managed execution descendants",
                     errno,
                 });
             }
@@ -287,18 +297,18 @@ impl<'a> GuardianWorker<'a> {
         if self.exec.is_some() || !self.start.requested() || !self.status.closed() {
             return;
         }
-        // The primary can exit before the guardian observes status-pipe EOF. A
-        // normal detached exit still confirms exec. A signaled primary needs an
-        // adopted descendant as evidence that the command ran.
+        // The guardian can observe a managed primary's exit before status-pipe
+        // EOF. A normal exit confirms exec. After a signal, an adopted
+        // descendant supplies the evidence that the worker reached exec.
         let exit_allows_confirmation = match self.exit {
             None => true,
-            Some(_) if !self.detached() => false,
+            Some(_) if !self.managed() => false,
             Some(WorkerExit::Exited(_)) => true,
             Some(WorkerExit::Signaled(_)) => match self.children.has_descendants() {
                 Ok(found) => found,
                 Err(errno) => {
                     self.record_error(GuardianError::System {
-                        operation: "inspect detached command descendants",
+                        operation: "inspect managed execution descendants",
                         errno,
                     });
                     false
@@ -346,12 +356,12 @@ impl<'a> GuardianWorker<'a> {
             .map_err(GuardianError::PrepareFrame)?;
         let pidfd = self.pidfd.as_ref().ok_or(GuardianError::NotPrepared)?;
         let identity = self.identity.take().ok_or(GuardianError::NotPrepared)?;
-        let terminal = self.terminal.take();
+        let keep_terminal = self.managed_login();
         let stdout = self.stdout.take();
         let stderr = self.stderr.take();
-        let (fds, count) = match terminal.as_ref() {
+        let (fds, count) = match self.terminal.as_ref() {
             Some(terminal) => ([terminal.raw(), identity.raw(), pidfd.raw(), -1], 3),
-            None if self.detached() => ([identity.raw(), pidfd.raw(), -1, -1], 2),
+            None if self.managed() => ([identity.raw(), pidfd.raw(), -1, -1], 2),
             None => (
                 [
                     identity.raw(),
@@ -362,10 +372,23 @@ impl<'a> GuardianWorker<'a> {
                 4,
             ),
         };
-        // The transport duplicates these endpoints before returning. Only its
-        // pending sender then owns the export copies; observation keeps pidfd.
+        // The pending sender takes its own copies before the guardian drops
+        // these data endpoints. The pidfd remains available for observation.
         send(frame, &fds[..count])?;
+        // Keep the same master alive across host disconnect so surviving
+        // descendants can keep using the PTY.
+        if !keep_terminal {
+            self.terminal.take();
+        }
         Ok(frame)
+    }
+
+    pub(super) fn login_terminal(&self) -> Option<&Descriptor> {
+        if self.managed_login() {
+            self.terminal.as_ref()
+        } else {
+            None
+        }
     }
 
     pub fn validate_start(&self, start: &StartRequest) -> Result<(), GuardianError> {

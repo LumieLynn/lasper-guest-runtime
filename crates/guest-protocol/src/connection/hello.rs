@@ -38,22 +38,14 @@ impl HelloRequest {
         required_features: crate::FeatureSet,
         limits: ControlLimits,
     ) -> Result<Self, PayloadCodecError> {
-        let mut offer = crate::HelloOffer::local(limits);
-        // Ordinary commands continue to request the legacy contract. Clients
-        // that use managed execution explicitly require the new capability.
-        if !required_features.contains(crate::FeatureSet::MANAGED_EXECUTION) {
-            offer.protocols.max_minor = 0;
-            offer.supported_features =
-                crate::FeatureSet::WORKER_PIDFD.union(crate::FeatureSet::EXECUTION_TIMEOUT);
-        }
-        Self::from_offer(offer, required_features)
+        Self::from_offer(crate::HelloOffer::local(limits), required_features)
     }
 
     pub const fn from_offer(
         offer: crate::HelloOffer,
         required_features: crate::FeatureSet,
     ) -> Result<Self, PayloadCodecError> {
-        if !offer.supported_features.contains(required_features) {
+        if !offer.base_features().contains(required_features) {
             return Err(PayloadCodecError::InvalidRequest);
         }
         match offer.validate() {
@@ -114,7 +106,7 @@ impl HelloRequest {
         {
             return Err(crate::CompatibilityError::InvalidSelection);
         }
-        let negotiated = crate::profile::negotiate_with(self, response.offer, profiles)?;
+        let negotiated = super::negotiation::negotiate_with(self, response.offer, profiles)?;
         if response.selected != negotiated.selection() {
             return Err(crate::CompatibilityError::InvalidSelection);
         }
@@ -148,7 +140,7 @@ impl HelloResponse {
         broker_id: BrokerId,
         profiles: &'static [crate::ProtocolProfile],
     ) -> Result<(Self, crate::NegotiatedProtocol), crate::CompatibilityError> {
-        let negotiated = crate::profile::negotiate_with(request, offer, profiles)?;
+        let negotiated = super::negotiation::negotiate_with(request, offer, profiles)?;
         Ok((
             Self {
                 offer,
@@ -255,5 +247,5 @@ impl BootstrapPayload for HelloRejected {
 }
 
 #[cfg(test)]
-#[path = "../../tests/messages/hello.rs"]
+#[path = "../../tests/connection/hello.rs"]
 mod tests;

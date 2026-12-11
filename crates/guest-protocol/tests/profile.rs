@@ -88,7 +88,7 @@ fn selected_profile_owns_capacities_and_feature_requirements() {
     let selected = negotiate_hello(request, offer()).unwrap();
     assert_eq!(
         selected.profile().version(),
-        ProtocolVersion { major: 1, minor: 0 }
+        ProtocolVersion { major: 1, minor: 1 }
     );
     assert_eq!(selected.profile().capacities(), &V1_0_CAPACITIES);
     assert_eq!(selected.limits().get(), request.limits());
@@ -128,8 +128,8 @@ fn incompatibility_is_decided_by_ranges_not_artifact_identity() {
     let wrong = HelloOffer {
         protocols: ProtocolRange {
             major: 1,
-            min_minor: 1,
-            max_minor: 1,
+            min_minor: 2,
+            max_minor: 2,
         },
         ..offer()
     };
@@ -280,7 +280,7 @@ fn negotiated_profile_dispatches_prepare_start_and_rejects_wrong_direction() {
         .unwrap();
     host.complete_protocol(selected).unwrap();
     let exit = ControlFrameHeader::new_with_version(
-        lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
+        selected.profile().version(),
         MessageKind::Exit,
         0,
         0,

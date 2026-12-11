@@ -5,7 +5,7 @@
 
 use core::task::Poll;
 use lasper_guest_protocol::{
-    ControlFrameHeader, EnforcedControlLimits, CONTROL_FRAME_HEADER_BYTES,
+    CleanupStatus, ControlFrameHeader, EnforcedControlLimits, CONTROL_FRAME_HEADER_BYTES,
 };
 
 use crate::memory::Mapping;
@@ -20,7 +20,7 @@ pub(super) const IO_TIMEOUT_MS: u64 = 5_000;
 pub(super) enum ReplyKind {
     Ready,
     Command,
-    Exit { final_report: bool },
+    Exit(CleanupStatus),
 }
 
 pub(super) struct Payload {

@@ -17,11 +17,15 @@ mod worker;
 use self::control::{CleanupRequest, ExpectedReply, PendingRequest};
 use self::operation::Operation;
 use self::worker::Worker;
-use super::{wire, BrokerSessionError, Command, Reply, SessionPhase, SessionSnapshot};
+use super::{
+    wire, BrokerSessionError, Command, LauncherExit, PreparedSession, Reply, SessionPhase,
+    SessionSnapshot,
+};
 use crate::stream::ControlIoEvent;
-use crate::{BrokerConnection, WorkerIdentityObservation};
+use crate::BrokerConnection;
 use lasper_guest_protocol::{
-    ControlFrameHeader, PreparationControl, PreparationControlKind, PrepareRequestFrame,
+    ControlFrameHeader, GuestProcess, PreparationControl, PreparationControlKind,
+    PrepareRequestFrame,
 };
 use std::future::pending;
 use std::sync::Arc;
@@ -35,11 +39,7 @@ pub(super) async fn run(
     payload: Box<[u8]>,
     mut commands: mpsc::Receiver<Command>,
     state: watch::Sender<SessionSnapshot>,
-    ready: Reply<(
-        lasper_guest_protocol::PreparationId,
-        WorkerIdentityObservation,
-        crate::PreparedIo,
-    )>,
+    ready: Reply<PreparedSession>,
     deadline: Instant,
     timeouts: crate::ClientTimeouts,
 ) {
@@ -81,6 +81,8 @@ pub(super) async fn run(
     };
     let preparation = worker.ready().response().preparation_id();
     let hello = connection.hello();
+    let launcher_exit = matches!(request.request().process(), GuestProcess::ManagedLogin)
+        .then(|| Arc::new(LauncherExit::default()));
     let mut owner = Owner {
         wire_state,
         hello,
@@ -90,6 +92,7 @@ pub(super) async fn run(
         token: PreparationControl::new(worker.ready().response().broker_id(), preparation),
         worker: Worker::Prepared(Box::new(worker)),
         state,
+        launcher_exit,
         next_id: header.request_id(),
         lease_deadline,
         renew_at: renewal(lease_deadline),
@@ -126,6 +129,7 @@ struct Owner<'payload> {
     token: PreparationControl,
     worker: Worker<'payload>,
     state: watch::Sender<SessionSnapshot>,
+    launcher_exit: Option<Arc<LauncherExit>>,
     next_id: u64,
     lease_deadline: Instant,
     renew_at: Instant,
@@ -182,9 +186,7 @@ impl Owner<'_> {
                 return Ok(());
             }
             if commands.is_closed() && !self.owner_gone {
-                if self.request.request().execution()
-                    == lasper_guest_protocol::ExecutionKind::Detached
-                {
+                if self.request.request().is_managed() {
                     self.wire_state.disconnect();
                     return Ok(());
                 }

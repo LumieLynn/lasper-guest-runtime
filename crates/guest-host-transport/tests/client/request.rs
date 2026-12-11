@@ -13,7 +13,7 @@ fn process_spec_maps_to_the_prepare_request() {
     };
     let request = to_prepare_request(&spec).unwrap();
 
-    assert_eq!(request.user(), "alice");
+    assert_eq!(request.user(), Some("alice"));
     assert_eq!(request.execution(), ExecutionKind::Terminal);
     assert_eq!(request.initial_size(), Some(size));
     assert!(matches!(request.process(), GuestProcess::Command(argv) if argv.argument_count() == 1));

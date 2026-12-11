@@ -17,8 +17,8 @@ pub use start::{StartError, StartOutcome};
 pub(crate) use wire::execution_timeout_ms;
 
 use crate::{BrokerConnection, StartOptions, WorkerIdentityObservation};
-use lasper_guest_protocol::{PreparationId, PrepareRequest};
-use std::sync::Arc;
+use lasper_guest_protocol::{ExitReport, PreparationId, PrepareRequest};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{timeout_at, Instant};
 
@@ -85,11 +85,35 @@ pub struct BrokerSession {
     io: Option<crate::PreparedIo>,
     commands: mpsc::Sender<Command>,
     state: watch::Receiver<SessionSnapshot>,
+    launcher_exit: Option<Arc<LauncherExit>>,
     timeouts: crate::ClientTimeouts,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, BrokerSessionError>>;
 type StartReply = oneshot::Sender<Result<StartOutcome, StartError>>;
+
+struct PreparedSession {
+    preparation: PreparationId,
+    observation: WorkerIdentityObservation,
+    io: crate::PreparedIo,
+    launcher_exit: Option<Arc<LauncherExit>>,
+}
+
+/// A login's first reported launcher exit is independent of later tree reports.
+#[derive(Default)]
+pub(crate) struct LauncherExit(OnceLock<ExitReport>);
+
+impl LauncherExit {
+    pub(crate) fn record(&self, report: ExitReport) {
+        if report.exit().is_some() {
+            let _ = self.0.set(report);
+        }
+    }
+
+    pub(crate) fn report(&self) -> Option<ExitReport> {
+        self.0.get().copied()
+    }
+}
 
 // The task can be aborted before its first poll or while awaiting I/O. Publish
 // the end of observation to every subscriber without claiming guest cleanup.
@@ -228,7 +252,7 @@ impl BrokerSession {
                 )
                 .await;
             });
-            let (preparation, observation, io) = timeout_at(deadline, received)
+            let prepared = timeout_at(deadline, received)
                 .await
                 .map_err(|_| BrokerSessionError::Deadline)?
                 .map_err(|_| BrokerSessionError::DriverStopped)??;
@@ -236,11 +260,12 @@ impl BrokerSession {
                 return Err(BrokerSessionError::Deadline);
             }
             Ok(Self {
-                preparation,
-                observation,
-                io: Some(io),
+                preparation: prepared.preparation,
+                observation: prepared.observation,
+                io: Some(prepared.io),
                 commands,
                 state: snapshots,
+                launcher_exit: prepared.launcher_exit,
                 timeouts,
             })
         }
@@ -268,6 +293,12 @@ impl BrokerSession {
     /// prepared after the session handle is dropped.
     pub fn subscribe(&self) -> watch::Receiver<SessionSnapshot> {
         self.state.clone()
+    }
+
+    pub(crate) fn launcher_exit(&self) -> &LauncherExit {
+        self.launcher_exit
+            .as_deref()
+            .expect("managed login records launcher exit")
     }
 
     /// Intermediate updates may be skipped. If this returns DriverStopped,

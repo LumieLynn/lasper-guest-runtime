@@ -2,8 +2,8 @@ use std::{future::Future, io};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use lasper_guest_host_transport::{
-    CommandPreview, ExecutionInspection, ExecutionSummary, ExecutionTimeout, ExitReason,
-    ExitStatus, Launch, StopOutcome, StopResult, Tree,
+    CommandPreview, ExecutionDetails, ExecutionId, ExecutionInspection, ExecutionSummary,
+    ExecutionTimeout, ExitReason, ExitStatus, Launch, ManagedKind, StopOutcome, StopResult, Tree,
 };
 
 const INSPECT_LABEL_WIDTH: usize = "Execution timeout".len();
@@ -18,14 +18,18 @@ pub fn execution_list(
     }
     writeln!(
         output,
-        "{:<64}  {:<10}  {:<13}  PRIMARY PROCESS",
-        "EXECUTION ID", "LAUNCH", "PROCESS TREE"
+        "{:<64}  {:<8}  {:<10}  {:<13}  PROCESS EXIT",
+        "EXECUTION ID", "KIND", "LAUNCH", "PROCESS TREE"
     )?;
     for execution in executions {
         write!(
             output,
-            "{}  {:<10}  {:<13}  ",
+            "{}  {:<8}  {:<10}  {:<13}  ",
             execution.id,
+            match execution.kind {
+                ManagedKind::DetachedCommand => "Command",
+                ManagedKind::LoginSession => "Login",
+            },
             launch_label(execution.launch),
             tree_label(execution.tree),
         )?;
@@ -39,13 +43,22 @@ pub fn execution_inspection(
     inspection: &ExecutionInspection,
 ) -> io::Result<()> {
     let summary = inspection.summary;
-    writeln!(output, "Execution {}", summary.id)?;
-    if let Some(command) = &inspection.command {
-        write_command(output, command)?;
+    write_execution_heading(output, summary.kind, summary.id)?;
+    match &inspection.details {
+        ExecutionDetails::DetachedCommand {
+            command,
+            execution_timeout,
+        } => {
+            if let Some(command) = command {
+                write_command(output, command)?;
+            }
+            write_execution_timeout(output, *execution_timeout)?;
+        }
+        ExecutionDetails::LoginSession => {}
     }
-    write_execution_timeout(output, inspection.execution_timeout)?;
     write_status(
         output,
+        summary.kind,
         summary.launch,
         summary.tree,
         summary.primary,
@@ -55,7 +68,7 @@ pub fn execution_inspection(
 }
 
 pub fn execution_stop(output: &mut impl io::Write, result: StopResult) -> io::Result<()> {
-    writeln!(output, "Execution {}", result.id)?;
+    write_execution_heading(output, result.kind, result.id)?;
     let tree = match result.outcome {
         StopOutcome::Stopping => {
             write_field_label(output, "Stop request")?;
@@ -65,12 +78,31 @@ pub fn execution_stop(output: &mut impl io::Write, result: StopResult) -> io::Re
         StopOutcome::Complete => Tree::Complete,
         StopOutcome::GuardianLost => Tree::GuardianLost,
     };
-    write_status(output, result.launch, tree, result.primary, result.reason)?;
+    write_status(
+        output,
+        result.kind,
+        result.launch,
+        tree,
+        result.primary,
+        result.reason,
+    )?;
     output.flush()
+}
+
+fn write_execution_heading(
+    output: &mut impl io::Write,
+    kind: ManagedKind,
+    id: ExecutionId,
+) -> io::Result<()> {
+    match kind {
+        ManagedKind::DetachedCommand => writeln!(output, "Execution {id}"),
+        ManagedKind::LoginSession => writeln!(output, "Login session {id}"),
+    }
 }
 
 fn write_status(
     output: &mut impl io::Write,
+    kind: ManagedKind,
     launch: Launch,
     tree: Tree,
     primary: Option<ExitStatus>,
@@ -84,7 +116,11 @@ fn write_status(
     writeln!(output)?;
     write_field_label(output, "Process tree")?;
     writeln!(output, "{}", tree_label(tree))?;
-    write_field_label(output, "Primary process")?;
+    let process = match kind {
+        ManagedKind::DetachedCommand => "Primary process",
+        ManagedKind::LoginSession => "Login launcher",
+    };
+    write_field_label(output, process)?;
     write_primary(output, primary)?;
     write_field_label(output, "Exit reason")?;
     match reason {

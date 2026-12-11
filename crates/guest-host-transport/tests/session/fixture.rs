@@ -122,7 +122,7 @@ impl Server {
                         &mut [0; MAX_PREPARE_UNESCAPE_BYTES],
                     )
                     .unwrap();
-                assert_eq!(request.request().user(), "alice");
+                assert_eq!(request.request().user(), Some("alice"));
                 request.request_id()
             };
             drop(prepare);

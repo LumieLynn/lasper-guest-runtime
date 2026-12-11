@@ -5,7 +5,7 @@ use lasper_guest_host_transport::raw::{
 };
 use lasper_guest_protocol::{
     BrokerId, CompatibilityError, ControlFrameHeader, ControlLimits, EnforcedControlLimits,
-    FeatureSet, HelloRequest, HelloResponse, MessageKind, ProtocolVersion,
+    FeatureSet, HelloOffer, HelloRequest, HelloResponse, MessageKind, ProtocolVersion,
     CONTROL_FRAME_HEADER_BYTES,
 };
 use lasper_guest_runtime::transport::GuestControlStream;
@@ -28,14 +28,20 @@ mod ancillary;
 use ancillary::send_with_rights;
 
 fn header(kind: MessageKind, payload: &[u8], descriptor_count: u16) -> ControlFrameHeader {
-    ControlFrameHeader::new_with_version(
-        lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
-        kind,
-        17,
-        payload.len() as u32,
-        descriptor_count,
-    )
-    .unwrap()
+    let version = match kind {
+        MessageKind::HelloRequest | MessageKind::HelloResponse | MessageKind::HelloRejected => {
+            ProtocolVersion::BOOTSTRAP
+        }
+        _ => {
+            let protocols = HelloOffer::local(ControlLimits::CURRENT).protocols;
+            ProtocolVersion {
+                major: protocols.major,
+                minor: protocols.max_minor,
+            }
+        }
+    };
+    ControlFrameHeader::new_with_version(version, kind, 17, payload.len() as u32, descriptor_count)
+        .unwrap()
 }
 
 fn current_limits() -> EnforcedControlLimits {
@@ -398,9 +404,9 @@ async fn host_rejects_minor_mismatch_before_reading_hello_or_established_payload
         } else {
             MessageKind::HelloResponse
         };
-        let mut bytes = header(kind, b"not sent", 0).encode();
-        bytes[14..16]
-            .copy_from_slice(&((ProtocolVersion { major: 1, minor: 0 }).minor + 1).to_le_bytes());
+        let frame = header(kind, b"not sent", 0);
+        let mut bytes = frame.encode();
+        bytes[14..16].copy_from_slice(&(frame.protocol_version().minor + 1).to_le_bytes());
         peer.write_all(&bytes).unwrap();
         let error = tokio::time::timeout(std::time::Duration::from_secs(1), host.receive_frame())
             .await

@@ -189,6 +189,7 @@ unsafe fn run_inner(
     events
         .reserve_capacity(BASE_POLL_FDS)
         .at("allocate broker poll storage")?;
+    let booted = startup.as_ref().is_some_and(|startup| startup.booted);
     let parent = startup
         .map(|startup| startup.handoff(&signals))
         .transpose()?;
@@ -208,6 +209,7 @@ unsafe fn run_inner(
         orphan_scan_pending: false,
         signals_usable: true,
         parent,
+        booted,
         #[cfg(feature = "network-ipv4")]
         network,
     }
@@ -239,6 +241,7 @@ struct Broker {
     orphan_scan_pending: bool,
     signals_usable: bool,
     parent: Option<Descriptor>,
+    booted: bool,
     #[cfg(feature = "network-ipv4")]
     network: Option<network::Child>,
 }
@@ -469,7 +472,7 @@ impl Broker {
             .reserve_capacity(BASE_POLL_FDS + self.registry.len() + 1)
             .at("grow broker poll storage")?;
         let slot = self.registry.reserve().at("grow guardian registry")?;
-        Self::spawn(self.id, slot, control, accepted_at)
+        Self::spawn(self.id, slot, control, accepted_at, self.booted)
     }
 
     fn spawn(
@@ -477,6 +480,7 @@ impl Broker {
         slot: registry::Reservation<'_>,
         control: Descriptor,
         accepted_at: u64,
+        booted: bool,
     ) -> Result<(), BrokerError> {
         let (broker, guardian) = linux::seqpacket_pair().at("create guardian channel")?;
         broker.nonblocking().at("configure guardian channel")?;
@@ -490,6 +494,7 @@ impl Broker {
                     guardian.raw(),
                     id,
                     accepted_at,
+                    booted,
                     session_entry,
                 )
             }

@@ -16,6 +16,7 @@ pub struct GuardianContext {
     supervisor: Supervisor,
     broker_id: BrokerId,
     hello: CompletedHello,
+    booted: bool,
     session_created: Cell<bool>,
     not_send: PhantomData<*mut ()>,
 }
@@ -26,12 +27,14 @@ impl GuardianContext {
         supervisor: Supervisor,
         broker_id: BrokerId,
         hello: CompletedHello,
+        booted: bool,
     ) -> Self {
         Self {
             connection,
             supervisor,
             broker_id,
             hello,
+            booted,
             session_created: Cell::new(false),
             not_send: PhantomData,
         }
@@ -39,6 +42,10 @@ impl GuardianContext {
 
     pub(in crate::session) const fn hello_request_id(&self) -> u64 {
         self.hello.request_id
+    }
+
+    pub(in crate::session) const fn booted(&self) -> bool {
+        self.booted
     }
 
     /// Owns this connection through Prepare, execution and descendant cleanup.

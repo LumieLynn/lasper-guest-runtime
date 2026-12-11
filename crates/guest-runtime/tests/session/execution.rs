@@ -48,7 +48,7 @@ fn full_additional_budget_preserves_defaults_and_explicit_empty_overrides() {
     let mut pointers = [core::ptr::null(); MAX_ENVIRONMENT_ENTRIES + 1];
     let mut environment = Environment::new(&mut storage, &mut pointers);
     environment
-        .for_account(account, &request, &capacities, &mut scratch)
+        .prepare(Some(account), &request, &capacities, &mut scratch)
         .unwrap();
     let entries = entries(&environment);
     assert_eq!(entries.len(), 7);
@@ -90,7 +90,7 @@ fn selected_profile_limits_the_default_environment_independently() {
         ..V1_0_CAPACITIES
     };
     assert_eq!(
-        environment.for_account(account, &request, &capacities, &mut scratch),
+        environment.prepare(Some(account), &request, &capacities, &mut scratch),
         Err(E2BIG)
     );
 }
@@ -106,7 +106,7 @@ fn terminal_default_is_not_inherited_by_piped_processes() {
         let mut pointers = [core::ptr::null(); MAX_ENVIRONMENT_ENTRIES + 1];
         let mut environment = Environment::new(&mut storage, &mut pointers);
         environment
-            .for_account(account, &request, &V1_0_CAPACITIES, &mut scratch)
+            .prepare(Some(account), &request, &V1_0_CAPACITIES, &mut scratch)
             .unwrap();
         assert_eq!(
             entries(&environment).contains(&"TERM=dumb"),
@@ -132,7 +132,7 @@ fn prepared_environment_strings_and_pointers_stay_inside_the_mapping() {
     let bytes = memory.mapping.as_ref().len();
     let layout = EnvironmentLayout::new(&V1_0_CAPACITIES);
     let mut argv = [0; 64];
-    let mut execution = memory.prepare(account, &request, &mut argv).unwrap();
+    let mut execution = memory.prepare(Some(account), &request, &mut argv).unwrap();
     assert_eq!(bytes, 64 * 1024);
     assert_eq!(execution.environment.storage.len(), 32 * 1024);
     assert_eq!(execution.environment.pointers.len(), 39);

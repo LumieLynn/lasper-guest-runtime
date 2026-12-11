@@ -1,10 +1,9 @@
 //! The worker identity channel uses its own packet schema. Control-stream frame
 //! limits and feature gates do not apply to these packets.
 
+use super::{GuestIdentityReply, IdentityChallenge, IdentityChannelError};
 use crate::profile::{IdentitySchemaId, ProtocolProfile};
-use crate::{
-    GuestIdentityReply, IdentityChallenge, IdentityChannelError, PayloadCodecError, PrepareRequest,
-};
+use crate::{PayloadCodecError, PrepareRequest};
 
 impl ProtocolProfile {
     pub fn encode_identity_challenge(
@@ -37,7 +36,7 @@ impl ProtocolProfile {
         }
     }
 
-    /// Checks correlation and account metadata. The host must independently
+    /// Checks correlation and worker identity metadata. The host must independently
     /// verify kernel credentials, machine membership and UID/GID mappings.
     pub fn decode_identity_reply(
         &self,
@@ -58,7 +57,10 @@ impl ProtocolProfile {
         &self,
         reply: &GuestIdentityReply,
     ) -> Result<(), IdentityChannelError> {
-        if reply.guest_user().len() > self.capacities().user_name_bytes {
+        if reply
+            .guest_user()
+            .is_some_and(|name| name.len() > self.capacities().user_name_bytes)
+        {
             return Err(IdentityChannelError::Payload(
                 PayloadCodecError::InvalidRequest,
             ));

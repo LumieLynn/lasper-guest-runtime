@@ -102,7 +102,11 @@ impl<'a> ExecutionReports<'a> {
         }
     }
 
-    pub(super) fn managed_status(&self, preparation: PreparationId) -> Status {
+    pub(super) fn managed_status(
+        &self,
+        preparation: PreparationId,
+        kind: lasper_guest_protocol::managed::ManagedKind,
+    ) -> Status {
         let launch = match self.execution {
             ExecutionStatus::NotStarted => Launch::Preparing,
             ExecutionStatus::Starting => Launch::Starting,
@@ -118,6 +122,7 @@ impl<'a> ExecutionReports<'a> {
         };
         Status {
             preparation,
+            kind,
             launch,
             primary: self.primary_exit,
             tree,
@@ -149,6 +154,23 @@ impl<'a> ExecutionReports<'a> {
             None
         };
         Ok(Some(report.with_failure(failure).unwrap_or(report)))
+    }
+
+    pub(super) fn login_exit_report(&self) -> Result<Option<ExitReport>, GuardianError> {
+        if self.reason.is_none()
+            && self.execution == ExecutionStatus::Started
+            && self.primary_exit.is_some()
+        {
+            return ExitReport::new(
+                self.execution,
+                self.primary_exit,
+                CleanupStatus::Draining,
+                ExitReason::WorkerExited,
+            )
+            .map(Some)
+            .map_err(|_| GuardianError::ReplyEncoding);
+        }
+        self.exit_report()
     }
 }
 

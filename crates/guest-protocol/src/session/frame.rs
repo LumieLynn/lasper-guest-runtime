@@ -1,13 +1,11 @@
-//! Envelope and correlation checks shared by descriptor-free session codecs.
-//! These helpers bind replies to requests and preparations. The selected version,
-//! capacities and feature gates are checked by NegotiatedProtocol.
+//! Profile bounds and correlation checks for session frames.
 
 use serde::Serialize;
 
 use crate::json::encode_json_payload;
 use crate::{
     BrokerId, ControlFrameError, ControlFrameHeader, ControlFrameHeaderError, MessageKind,
-    PayloadCodecError, PreparationId,
+    PayloadCodecError, PreparationId, ProtocolProfile,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,6 +30,21 @@ pub enum SessionFrameError {
     UnexpectedMessageKind { actual: MessageKind },
     MismatchedRequestId { expected: u64, actual: u64 },
     UnexpectedDescriptors { declared: u16, received: usize },
+}
+
+impl ProtocolProfile {
+    pub(crate) fn validate_session_header(
+        &self,
+        header: ControlFrameHeader,
+    ) -> Result<(), SessionFrameError> {
+        header
+            .validate_version(self.version())
+            .map_err(SessionFrameError::ProtocolVersion)?;
+        self.capacities()
+            .control_limits()
+            .validate_header(header)
+            .map_err(SessionFrameError::Limit)
+    }
 }
 
 pub(super) fn validate_session_frame(

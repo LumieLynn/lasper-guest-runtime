@@ -99,5 +99,5 @@ pub const BOOTSTRAP_MANIFEST: BootstrapManifest = BootstrapManifest {
 };
 
 #[cfg(test)]
-#[path = "../../tests/messages/bootstrap.rs"]
+#[path = "../../tests/connection/bootstrap.rs"]
 mod tests;

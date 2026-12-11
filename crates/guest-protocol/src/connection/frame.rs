@@ -1,4 +1,6 @@
-use crate::{ProtocolVersion, MAX_CONTROL_FRAME_BYTES};
+//! Binary framing for the control stream, including Hello and extensions.
+
+use crate::{ProtocolVersion, ProtocolVersionMismatch, MAX_CONTROL_FRAME_BYTES};
 
 const CONTROL_FRAME_MAGIC: [u8; 8] = *b"LSPGCTL1";
 const CONTROL_FRAME_FORMAT: u16 = 1;
@@ -24,6 +26,8 @@ pub enum MessageKind {
     Exit = 10,
     Error = 11,
     HelloRejected = 12,
+    SelectExtension = 13,
+    ExtensionSelection = 14,
 }
 
 impl MessageKind {
@@ -41,6 +45,8 @@ impl MessageKind {
             10 => Ok(Self::Exit),
             11 => Ok(Self::Error),
             12 => Ok(Self::HelloRejected),
+            13 => Ok(Self::SelectExtension),
+            14 => Ok(Self::ExtensionSelection),
             _ => Err(ControlFrameHeaderError::UnknownMessageKind),
         }
     }
@@ -105,6 +111,17 @@ impl ControlFrameHeader {
             major: self.protocol_major,
             minor: self.protocol_minor,
         }
+    }
+
+    pub(crate) fn validate_version(
+        self,
+        expected: ProtocolVersion,
+    ) -> Result<(), ProtocolVersionMismatch> {
+        let actual = self.protocol_version();
+        if actual != expected {
+            return Err(ProtocolVersionMismatch { expected, actual });
+        }
+        Ok(())
     }
 
     pub const fn request_id(self) -> u64 {
@@ -359,5 +376,5 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 }
 
 #[cfg(test)]
-#[path = "../tests/frame/header.rs"]
+#[path = "../../tests/connection/frame.rs"]
 mod tests;

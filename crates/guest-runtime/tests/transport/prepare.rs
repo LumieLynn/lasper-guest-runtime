@@ -50,7 +50,7 @@ fn freezing_requires_the_header_that_allocated_the_storage() {
     let broker = BrokerId::new([1; 16]);
     let expected = header(MessageKind::PrepareRequest, 2, 0);
     let actual = lasper_guest_protocol::ControlFrameHeader::new_with_version(
-        lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
+        expected.protocol_version(),
         MessageKind::PrepareRequest,
         expected.request_id() + 1,
         2,

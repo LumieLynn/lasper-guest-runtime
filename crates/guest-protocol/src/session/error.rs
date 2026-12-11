@@ -1,11 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+use super::codec::{invalid_schema, unexpected_schema, FieldPresence};
 use super::frame::{
     check_reply, codec_error, encode_frame, SessionFrameError, SessionPayloadError,
 };
 use super::GuestFailureStage;
 use crate::json::decode_json_payload;
-use crate::{BrokerId, ControlFrameHeader, MessageKind, PreparationId, PrepareRequestFrame};
+use crate::{
+    BrokerId, ControlFrameHeader, Direction, MessageKind, NegotiatedProtocol, PreparationId,
+    PrepareRequestFrame, SchemaId,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,7 +117,7 @@ impl ErrorFrame {
         self.wire.preparation_id
     }
 
-    pub(crate) fn encode_parts_with_version(
+    fn encode_parts_with_version(
         &self,
         version: crate::ProtocolVersion,
         payload: &mut [u8],
@@ -129,7 +133,7 @@ impl ErrorFrame {
 
     /// Decode against the request envelope that was sent, not a token supplied
     /// by the error itself. Prepare errors may predate assignment of a worker.
-    pub(crate) fn decode_for(
+    fn decode_for(
         request_header: ControlFrameHeader,
         request: &PrepareRequestFrame<'_>,
         preparation_id: Option<PreparationId>,
@@ -190,5 +194,59 @@ impl GuestOperation {
             MessageKind::Close => Some(Self::Close),
             _ => None,
         }
+    }
+}
+
+impl FieldPresence for ErrorFrame {
+    fn field_present(&self, path: &str) -> Option<bool> {
+        match path {
+            "broker_id" | "operation" | "code" => Some(true),
+            "preparation_id" => Some(self.preparation_id().is_some()),
+            "errno" => Some(self.errno().is_some()),
+            "stage" => Some(self.stage().is_some()),
+            _ => None,
+        }
+    }
+}
+
+impl NegotiatedProtocol {
+    pub fn encode_error(
+        &self,
+        frame: &ErrorFrame,
+        payload: &mut [u8],
+    ) -> Result<(ControlFrameHeader, usize), SessionFrameError> {
+        self.encode_session(
+            MessageKind::Error,
+            Direction::GuestToHost,
+            frame,
+            |schema| match schema {
+                SchemaId::ErrorV1 => {
+                    frame.encode_parts_with_version(self.profile().version(), payload)
+                }
+                _ => Err(invalid_schema()),
+            },
+        )
+    }
+
+    pub fn decode_error(
+        &self,
+        request_header: ControlFrameHeader,
+        request: &PrepareRequestFrame<'_>,
+        preparation: Option<PreparationId>,
+        header: ControlFrameHeader,
+        payload: &[u8],
+        descriptors: usize,
+    ) -> Result<ErrorFrame, SessionFrameError> {
+        self.decode_session(header, Direction::GuestToHost, |schema| match schema {
+            SchemaId::ErrorV1 => ErrorFrame::decode_for(
+                request_header,
+                request,
+                preparation,
+                header,
+                payload,
+                descriptors,
+            ),
+            _ => Err(unexpected_schema(header.kind())),
+        })
     }
 }

@@ -56,20 +56,21 @@ fn identity_codecs_enforce_the_selected_user_capacity() {
 
 fn check_session_envelope(
     encode: impl Fn(
-        &ProtocolProfile,
+        &NegotiatedProtocol,
         &mut [u8],
     ) -> Result<(ControlFrameHeader, usize), SessionFrameError>,
-    decode: impl Fn(&ProtocolProfile, ControlFrameHeader, &[u8]) -> Result<(), SessionFrameError>,
+    decode: impl Fn(&NegotiatedProtocol, ControlFrameHeader, &[u8]) -> Result<(), SessionFrameError>,
 ) {
     let profile = ProtocolProfile {
         version: ProtocolVersion { major: 1, minor: 1 },
         ..protocol_profiles()[0]
     };
+    let protocol = codec(&profile);
     let mut bytes = [0; 4096];
-    let (header, length) = encode(&profile, &mut bytes).unwrap();
+    let (header, length) = encode(&protocol, &mut bytes).unwrap();
     assert_eq!(header.protocol_version(), profile.version());
     let payload = &bytes[..length];
-    decode(&profile, header, payload).unwrap();
+    decode(&protocol, header, payload).unwrap();
     let wrong_version = ControlFrameHeader::new_with_version(
         ProtocolVersion { major: 1, minor: 0 },
         header.kind(),
@@ -79,7 +80,7 @@ fn check_session_envelope(
     )
     .unwrap();
     assert_eq!(
-        decode(&profile, wrong_version, payload),
+        decode(&protocol, wrong_version, payload),
         Err(SessionFrameError::ProtocolVersion(
             ProtocolVersionMismatch {
                 expected: profile.version(),
@@ -101,8 +102,14 @@ fn check_session_envelope(
         declared: maximum + 1,
         maximum,
     });
+    let limited = codec(&limited);
     assert_eq!(decode(&limited, header, payload), Err(error));
     assert_eq!(encode(&limited, &mut bytes), Err(error));
+}
+
+fn codec(profile: &ProtocolProfile) -> NegotiatedProtocol {
+    let profile = std::boxed::Box::leak(std::boxed::Box::new(*profile));
+    NegotiatedProtocol::fixture(profile, profile.features(), ControlLimits::CURRENT)
 }
 
 #[test]
@@ -150,7 +157,7 @@ fn every_session_codec_checks_its_profile_version_and_frame_capacity() {
         StartRequest::new(&request, preparation, None, Some(100)).unwrap(),
     );
     check_session_envelope(
-        |profile, output| profile.encode_start(&start, output),
+        |profile, output| profile.encode_start_frame(&start, output),
         |profile, header, payload| {
             profile
                 .decode_start_frame(4, &request, preparation, header, payload, 0)
@@ -159,7 +166,7 @@ fn every_session_codec_checks_its_profile_version_and_frame_capacity() {
     );
     let accepted = StartAcceptedFrame::new(4, control);
     check_session_envelope(
-        |profile, output| profile.encode_start_accepted(&accepted, output),
+        |protocol, output| protocol.encode_start_accepted(&accepted, output),
         |profile, header, payload| {
             profile
                 .decode_start_accepted(4, &request, preparation, header, payload, 0)
@@ -449,6 +456,8 @@ fn profile_lease_and_timeout_limits_apply_to_both_codec_directions() {
     let preparation = PreparationId::new([2; 16]);
     let token = PreparationControl::new(request.broker_id(), preparation);
     let command = PreparationControlFrame::new(4, PreparationControlKind::Recheck, token);
+    let high_codec = codec(&high);
+    let low_codec = codec(&low);
     for value in [1, 100, 101] {
         let accepted = value <= 100;
         let ready = request
@@ -474,17 +483,18 @@ fn profile_lease_and_timeout_limits_apply_to_both_codec_directions() {
             },
         )
         .unwrap();
-        let (header, length) = high.encode_control_reply(&reply, &mut bytes).unwrap();
-        assert!(high
+        let (header, length) = high_codec.encode_control_reply(&reply, &mut bytes).unwrap();
+        assert!(high_codec
             .decode_control_reply(&command, header, &bytes[..length], 0)
             .is_ok());
         assert_eq!(
-            low.decode_control_reply(&command, header, &bytes[..length], 0)
+            low_codec
+                .decode_control_reply(&command, header, &bytes[..length], 0)
                 .is_ok(),
             accepted
         );
         assert_eq!(
-            low.encode_control_reply(&reply, &mut bytes).is_ok(),
+            low_codec.encode_control_reply(&reply, &mut bytes).is_ok(),
             accepted
         );
 
@@ -492,18 +502,23 @@ fn profile_lease_and_timeout_limits_apply_to_both_codec_directions() {
             5,
             StartRequest::new(&request, preparation, None, Some(u64::from(value))).unwrap(),
         );
-        let (header, length) = high.encode_start(&start, &mut bytes).unwrap();
-        assert!(high
+        let (header, length) = high_codec.encode_start_frame(&start, &mut bytes).unwrap();
+        assert!(high_codec
             .decode_start_frame(5, &request, preparation, header, &bytes[..length], 0)
             .is_ok());
         assert_eq!(
-            low.decode_start_frame(5, &request, preparation, header, &bytes[..length], 0)
+            low_codec
+                .decode_start_frame(5, &request, preparation, header, &bytes[..length], 0)
                 .is_ok(),
             accepted
         );
-        assert_eq!(low.encode_start(&start, &mut bytes).is_ok(), accepted);
         assert_eq!(
-            low.encode_start_payload(start.request(), &mut bytes)
+            low_codec.encode_start_frame(&start, &mut bytes).is_ok(),
+            accepted
+        );
+        assert_eq!(
+            low_codec
+                .encode_start_payload(start.request(), &mut bytes)
                 .is_ok(),
             accepted
         );
@@ -563,6 +578,7 @@ fn prepare_uses_the_selected_environment_capacity_and_scratch_requirement() {
 #[test]
 fn every_registered_codec_controls_both_encoding_and_decoding() {
     let baseline = &protocol_profiles()[0];
+    let baseline_codec = codec(baseline);
     let request = request();
     let preparation = PreparationId::new([2; 16]);
     let token = PreparationControl::new(request.broker_id(), preparation);
@@ -608,6 +624,7 @@ fn every_registered_codec_controls_both_encoding_and_decoding() {
             messages: std::boxed::Box::leak(std::boxed::Box::new([wrong])),
             ..*baseline
         };
+        let protocol = codec(&profile);
         let mut bytes = [0; 4096];
         let (header, length) = match schema.codec {
             SchemaId::TestPrepare | SchemaId::TestStart | SchemaId::TestExit => {
@@ -651,13 +668,13 @@ fn every_registered_codec_controls_both_encoding_and_decoding() {
                 };
                 let command = PreparationControlFrame::new(4, kind, token);
                 if schema.codec == SchemaId::ControlRequestV1 {
-                    assert!(profile
+                    assert!(protocol
                         .encode_control_request(&command, &mut bytes)
                         .is_err());
-                    let (header, length) = baseline
+                    let (header, length) = baseline_codec
                         .encode_control_request(&command, &mut bytes)
                         .unwrap();
-                    assert!(baseline
+                    assert!(baseline_codec
                         .decode_control_request(
                             4,
                             &request,
@@ -667,7 +684,7 @@ fn every_registered_codec_controls_both_encoding_and_decoding() {
                             0
                         )
                         .is_ok());
-                    assert!(profile
+                    assert!(protocol
                         .decode_control_request(
                             4,
                             &request,
@@ -689,73 +706,76 @@ fn every_registered_codec_controls_both_encoding_and_decoding() {
                         }
                     };
                     let frame = ControlReplyFrame::new(command, status).unwrap();
-                    assert!(profile.encode_control_reply(&frame, &mut bytes).is_err());
-                    let (header, length) =
-                        baseline.encode_control_reply(&frame, &mut bytes).unwrap();
-                    assert!(baseline
+                    assert!(protocol.encode_control_reply(&frame, &mut bytes).is_err());
+                    let (header, length) = baseline_codec
+                        .encode_control_reply(&frame, &mut bytes)
+                        .unwrap();
+                    assert!(baseline_codec
                         .decode_control_reply(&command, header, &bytes[..length], 0)
                         .is_ok());
-                    assert!(profile
+                    assert!(protocol
                         .decode_control_reply(&command, header, &bytes[..length], 0)
                         .is_err());
                 }
                 continue;
             }
             SchemaId::StartV1 => {
-                assert!(profile.encode_start(&start, &mut bytes).is_err());
-                baseline.encode_start(&start, &mut bytes).unwrap()
+                assert!(protocol.encode_start_frame(&start, &mut bytes).is_err());
+                baseline_codec
+                    .encode_start_frame(&start, &mut bytes)
+                    .unwrap()
             }
             SchemaId::StartAcceptedV1 => {
-                assert!(profile
+                assert!(protocol
                     .encode_start_accepted(&accepted, &mut bytes)
                     .is_err());
-                baseline
+                baseline_codec
                     .encode_start_accepted(&accepted, &mut bytes)
                     .unwrap()
             }
             SchemaId::ExitV1 => {
-                assert!(profile.encode_exit(&exit, &mut bytes).is_err());
-                baseline.encode_exit(&exit, &mut bytes).unwrap()
+                assert!(protocol.encode_exit(&exit, &mut bytes).is_err());
+                baseline_codec.encode_exit(&exit, &mut bytes).unwrap()
             }
             SchemaId::ErrorV1 => {
-                assert!(profile.encode_error(&error, &mut bytes).is_err());
-                baseline.encode_error(&error, &mut bytes).unwrap()
+                assert!(protocol.encode_error(&error, &mut bytes).is_err());
+                baseline_codec.encode_error(&error, &mut bytes).unwrap()
             }
         };
         let payload = &bytes[..length];
         match schema.codec {
             SchemaId::StartV1 => {
-                assert!(baseline
+                assert!(baseline_codec
                     .decode_start_frame(3, &request, preparation, header, payload, 0)
                     .is_ok());
-                assert!(profile
+                assert!(protocol
                     .decode_start_frame(3, &request, preparation, header, payload, 0)
                     .is_err());
             }
             SchemaId::StartAcceptedV1 => {
-                assert!(baseline
+                assert!(baseline_codec
                     .decode_start_accepted(3, &request, preparation, header, payload, 0)
                     .is_ok());
-                assert!(profile
+                assert!(protocol
                     .decode_start_accepted(3, &request, preparation, header, payload, 0)
                     .is_err());
             }
             SchemaId::ExitV1 => {
-                assert!(baseline
+                assert!(baseline_codec
                     .decode_exit(&request, preparation, header, payload, 0)
                     .is_ok());
-                assert!(profile
+                assert!(protocol
                     .decode_exit(&request, preparation, header, payload, 0)
                     .is_err());
             }
             SchemaId::ErrorV1 => {
-                let (sent, _) = baseline
+                let (sent, _) = baseline_codec
                     .encode_control_request(&control, &mut [0; 4096])
                     .unwrap();
-                assert!(baseline
+                assert!(baseline_codec
                     .decode_error(sent, &request, Some(preparation), header, payload, 0)
                     .is_ok());
-                assert!(profile
+                assert!(protocol
                     .decode_error(sent, &request, Some(preparation), header, payload, 0)
                     .is_err());
             }
@@ -767,7 +787,9 @@ fn every_registered_codec_controls_both_encoding_and_decoding() {
         messages: &[],
         ..*baseline
     };
-    assert!(empty.encode_control_reply(&reply, &mut [0; 4096]).is_err());
+    assert!(codec(&empty)
+        .encode_control_reply(&reply, &mut [0; 4096])
+        .is_err());
 }
 
 #[test]
@@ -797,11 +819,8 @@ fn profile_fields_and_field_gates_are_not_global_defaults() {
     assert_eq!(PROFILE.identity_schema(), IdentitySchemaId::IdentityV1);
     let request = request();
     let preparation = PreparationId::new([2; 16]);
-    let protocol = NegotiatedProtocol {
-        profile: &PROFILE,
-        features: FeatureSet::WORKER_PIDFD,
-        limits: EnforcedControlLimits::new(ControlLimits::CURRENT),
-    };
+    let protocol =
+        NegotiatedProtocol::fixture(&PROFILE, FeatureSet::WORKER_PIDFD, ControlLimits::CURRENT);
     let timeout = StartRequest::new(&request, preparation, None, Some(10)).unwrap();
     assert!(protocol.validate_start(&timeout).is_ok());
     let resized = StartRequest::new(
@@ -817,17 +836,16 @@ fn profile_fields_and_field_gates_are_not_global_defaults() {
     );
     let frame = StartFrame::new(3, resized);
     assert!(protocol.encode_start_frame(&frame, &mut [0; 4096]).is_err());
-    let (header, length) = PROFILE.encode_start(&frame, &mut [0; 4096]).unwrap();
+    let enabled = NegotiatedProtocol::fixture(
+        &PROFILE,
+        FeatureSet::WORKER_PIDFD.union(FeatureSet::EXECUTION_TIMEOUT),
+        ControlLimits::CURRENT,
+    );
     let mut bytes = [0; 4096];
-    PROFILE.encode_start(&frame, &mut bytes).unwrap();
+    let (header, length) = enabled.encode_start_frame(&frame, &mut bytes).unwrap();
     assert!(protocol
         .decode_start_frame(3, &request, preparation, header, &bytes[..length], 0)
         .is_err());
-    let enabled = NegotiatedProtocol {
-        features: FeatureSet::WORKER_PIDFD.union(FeatureSet::EXECUTION_TIMEOUT),
-        ..protocol
-    };
-    assert!(enabled.encode_start_frame(&frame, &mut bytes).is_ok());
     assert!(enabled
         .decode_start_frame(3, &request, preparation, header, &bytes[..length], 0)
         .is_ok());

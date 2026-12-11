@@ -199,6 +199,11 @@ impl ControlConnectionState {
         header: crate::ControlFrameHeader,
         direction: Direction,
     ) -> Result<(), ControlSessionError> {
+        if crate::extension::direction(header.kind()).is_some_and(|expected| {
+            protocol.supports_extension_negotiation() && expected == direction
+        }) {
+            return Ok(());
+        }
         let features = protocol.features();
         let schema = protocol.profile().schema(header.kind(), direction);
         if !schema.is_some_and(|schema| features.contains(schema.required_features)) {
@@ -271,21 +276,14 @@ fn validate_established_header(
     if BOOTSTRAP_MANIFEST.schema(header.kind()).is_some() {
         return Err(ControlSessionError::UnexpectedHello);
     }
-    let expected = selected_version;
-    if header.protocol_version() != expected {
-        return Err(ControlSessionError::ProtocolVersion(
-            ProtocolVersionMismatch {
-                expected,
-                actual: header.protocol_version(),
-            },
-        ));
-    }
-    match limits.validate_header(header) {
-        Ok(()) => Ok(()),
-        Err(error) => Err(ControlSessionError::Limit(error)),
-    }
+    header
+        .validate_version(selected_version)
+        .map_err(ControlSessionError::ProtocolVersion)?;
+    limits
+        .validate_header(header)
+        .map_err(ControlSessionError::Limit)
 }
 
 #[cfg(test)]
-#[path = "../../tests/messages/connection.rs"]
+#[path = "../../tests/connection/state.rs"]
 mod tests;

@@ -2,7 +2,7 @@ use crate::process::ProcessHandle;
 use crate::UnixControlStream;
 use lasper_guest_protocol::{
     BrokerId, ControlLimitError, ControlLimits, EnforcedControlLimits, ExecutionKind, FeatureSet,
-    HelloRequest, PayloadCodecError, PrepareFrameError, PrepareReady, PrepareRequest,
+    HelloOffer, HelloRequest, PayloadCodecError, PrepareFrameError, PrepareReady, PrepareRequest,
     PrepareRequestFrame,
 };
 use std::fmt;
@@ -35,8 +35,11 @@ impl WorkerHello {
                 available: limits.max_control_frame_bytes(),
             });
         }
-        let request = HelloRequest::new(FeatureSet::WORKER_PIDFD.union(required), limits)
-            .map_err(WorkerReadinessError::InvalidRequest)?;
+        let request = HelloRequest::from_offer(
+            HelloOffer::local(limits).with_extension_negotiation(),
+            FeatureSet::WORKER_PIDFD.union(required),
+        )
+        .map_err(WorkerReadinessError::InvalidRequest)?;
         // SAFETY: This opens a handle to the calling process, which remains
         // live throughout the local readiness check.
         let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) };

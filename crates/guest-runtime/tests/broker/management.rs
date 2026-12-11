@@ -2,7 +2,7 @@ extern crate std;
 
 use super::*;
 use lasper_guest_protocol::managed::{
-    self, CommandPreview, ExecutionTimeout, Inspection, Launch, Tree,
+    self, CommandPreview, ExecutionTimeout, Inspection, InspectionDetails, Launch, Tree,
 };
 use std::{
     io::{Read, Write},
@@ -67,6 +67,7 @@ fn inspect_response_includes_timeout_after_command_preview() {
     ] {
         let status = Status {
             preparation,
+            kind: lasper_guest_protocol::managed::ManagedKind::DetachedCommand,
             launch,
             primary,
             tree,
@@ -74,8 +75,10 @@ fn inspect_response_includes_timeout_after_command_preview() {
         };
         let inspection = Inspection {
             status,
-            command: Some(command),
-            execution_timeout,
+            details: InspectionDetails::DetachedCommand {
+                command: Some(command),
+                execution_timeout,
+            },
         };
         let response = Response::inspection(broker, Some(inspection)).unwrap();
         let (header, records) = response.bytes().split_at(RESPONSE_HEADER_BYTES);

@@ -1,5 +1,6 @@
 use super::*;
 use crate::session::{WorkerFailure, WorkerStage};
+use lasper_guest_protocol::managed::ManagedKind;
 
 fn worker() -> WorkerProcessObservation {
     WorkerProcessObservation {
@@ -74,7 +75,7 @@ fn start_without_exec_evidence_stays_unknown_during_cleanup() {
         },
     };
     let reports = ExecutionReports::new(&observation);
-    let status = reports.managed_status(PreparationId::new([9; 16]));
+    let status = reports.managed_status(PreparationId::new([9; 16]), ManagedKind::DetachedCommand);
     let exit = reports.exit_report().unwrap().unwrap();
 
     assert_eq!(status.launch, Launch::Unknown);
@@ -98,7 +99,7 @@ fn detached_primary_exit_is_reported_while_descendants_are_active() {
         },
     };
     let reports = ExecutionReports::new(&running);
-    let active = reports.managed_status(preparation);
+    let active = reports.managed_status(preparation, ManagedKind::DetachedCommand);
     assert_eq!(active.launch, Launch::Started);
     assert_eq!(active.primary, Some(ExitStatus::Exited(42)));
     assert_eq!(active.tree, Tree::Active);
@@ -113,7 +114,7 @@ fn detached_primary_exit_is_reported_while_descendants_are_active() {
         },
     };
     let reports = ExecutionReports::new(&complete);
-    let status = reports.managed_status(preparation);
+    let status = reports.managed_status(preparation, ManagedKind::DetachedCommand);
     let exit = reports.exit_report().unwrap().unwrap();
 
     assert_eq!(status.launch, active.launch);

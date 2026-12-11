@@ -1,11 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+use super::codec::{invalid_schema, unexpected_schema, FieldPresence};
 use super::frame::{
     check_reply, codec_error, encode_frame, validate_token, SessionFrameError, SessionPayloadError,
 };
 use super::{GuestFailure, GuestFailureStage};
 use crate::json::decode_json_payload;
-use crate::{BrokerId, ControlFrameHeader, MessageKind, PreparationId, PrepareRequestFrame};
+use crate::{
+    BrokerId, ControlFrameHeader, Direction, MessageKind, NegotiatedProtocol, PreparationId,
+    PrepareRequestFrame, SchemaId,
+};
 
 #[cfg(test)]
 #[path = "../../tests/profile/exit_token.rs"]
@@ -35,7 +39,11 @@ pub enum ExitStatus {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CleanupStatus {
     InProgress,
-    Pending { errno: Option<i32> },
+    /// The login launcher exited while its descendants remain managed.
+    Draining,
+    Pending {
+        errno: Option<i32>,
+    },
     Complete,
 }
 
@@ -101,6 +109,8 @@ impl ExitReport {
             || matches!(execution, ExecutionStatus::Starting)
                 && (exit.is_some() || cleanup == CleanupStatus::Complete)
             || cleanup == CleanupStatus::Complete && exit.is_none()
+            || cleanup == CleanupStatus::Draining
+                && (reason != ExitReason::WorkerExited || execution != ExecutionStatus::Started)
             || !reason_matches_observation
         {
             return Err(SessionPayloadError::InvalidResponse);
@@ -204,6 +214,14 @@ impl ExitFrame {
         preparation_id: PreparationId,
         report: ExitReport,
     ) -> Result<Self, SessionPayloadError> {
+        if report.cleanup() == CleanupStatus::Draining
+            && !matches!(
+                request.request().process(),
+                crate::GuestProcess::ManagedLogin
+            )
+        {
+            return Err(SessionPayloadError::InvalidResponse);
+        }
         Ok(Self {
             request_id: request.request_id(),
             broker_id: request.broker_id(),
@@ -219,7 +237,7 @@ impl ExitFrame {
         self.report
     }
 
-    pub(crate) fn encode_parts_with_version(
+    fn encode_parts_with_version(
         &self,
         version: crate::ProtocolVersion,
         payload: &mut [u8],
@@ -241,7 +259,7 @@ impl ExitFrame {
         )
     }
 
-    pub(crate) fn decode_for(
+    fn decode_for(
         request: &PrepareRequestFrame<'_>,
         preparation_id: PreparationId,
         header: ControlFrameHeader,
@@ -273,5 +291,64 @@ impl ExitFrame {
             .and_then(|report| report.with_failure(wire.failure))
             .map_err(SessionFrameError::Payload)?;
         Self::new(request, preparation_id, report).map_err(SessionFrameError::Payload)
+    }
+}
+
+impl FieldPresence for ExitFrame {
+    fn field_present(&self, path: &str) -> Option<bool> {
+        match path {
+            "broker_id" | "preparation_id" | "execution" | "cleanup" | "reason" => Some(true),
+            "exit" => Some(self.report().exit().is_some()),
+            "failure" => Some(self.report().failure().is_some()),
+            _ => None,
+        }
+    }
+}
+
+impl NegotiatedProtocol {
+    pub fn encode_exit(
+        &self,
+        frame: &ExitFrame,
+        payload: &mut [u8],
+    ) -> Result<(ControlFrameHeader, usize), SessionFrameError> {
+        self.encode_session(
+            MessageKind::Exit,
+            Direction::GuestToHost,
+            frame,
+            |schema| match schema {
+                #[cfg(test)]
+                SchemaId::TestExit => {
+                    crate::profile::schema_fixture::encode_exit(self.profile(), frame, payload)
+                }
+                SchemaId::ExitV1 => {
+                    frame.encode_parts_with_version(self.profile().version(), payload)
+                }
+                _ => Err(invalid_schema()),
+            },
+        )
+    }
+
+    pub fn decode_exit(
+        &self,
+        request: &PrepareRequestFrame<'_>,
+        preparation: PreparationId,
+        header: ControlFrameHeader,
+        payload: &[u8],
+        descriptors: usize,
+    ) -> Result<ExitFrame, SessionFrameError> {
+        self.decode_session(header, Direction::GuestToHost, |schema| match schema {
+            #[cfg(test)]
+            SchemaId::TestExit => crate::profile::schema_fixture::decode_exit(
+                request,
+                preparation,
+                header,
+                payload,
+                descriptors,
+            ),
+            SchemaId::ExitV1 => {
+                ExitFrame::decode_for(request, preparation, header, payload, descriptors)
+            }
+            _ => Err(unexpected_schema(header.kind())),
+        })
     }
 }

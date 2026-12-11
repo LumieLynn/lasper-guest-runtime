@@ -1,8 +1,8 @@
-//! Child-side setup and the private Start gate.
+//! Worker setup and the private Start gate.
 //!
-//! Account resolution, credentials, argv and environment are fixed before the
-//! worker reports Prepared. While waiting for Start, it answers identity
-//! challenges as the selected account. Only the guardian can release its exec.
+//! The worker establishes its execution identity before reporting Prepared.
+//! Managed login keeps guest root for the launcher so the login program can
+//! authenticate the account after the guardian releases Start.
 
 use lasper_guest_protocol::{
     ExecutionKind, GuestIdentityReply, GuestProcess, PreparationId, PrepareRequestFrame,
@@ -103,8 +103,9 @@ impl<'a> WorkerBootstrap<'a> {
         fail(&self.status, failure)
     }
 
-    /// Resolves local passwd/group, switches identity and enters home before
-    /// publishing Prepared. Identity challenges are answered under that identity.
+    /// Enters the selected account before publishing Prepared for a command
+    /// or account shell. The login launcher answers challenges as guest root
+    /// because the account is chosen after Start.
     ///
     /// The worker owns one WORKER_MEMORY_BYTES mapping for its account and
     /// buffers until exec/exit. Environment decoding and merging use a separate
@@ -116,15 +117,27 @@ impl<'a> WorkerBootstrap<'a> {
         };
         let storage = memory.storage();
         let account = Account::initialize(&mut storage.account);
-        if let Err(failure) = account.load(self.request.request().user(), &mut storage.scratch) {
-            self.fail(failure);
-        }
-        if let Err(failure) = account.enter(
-            self.request.request().execution() == ExecutionKind::Terminal,
-            matches!(self.request.request().process(), GuestProcess::LoginShell),
-        ) {
-            self.fail(failure);
-        }
+        let request = self.request.request();
+        let account = if let Some(user) = request.user() {
+            if let Err(failure) = account.load(user, &mut storage.scratch) {
+                self.fail(failure);
+            }
+            if let Err(failure) = account.enter(
+                request.execution() == ExecutionKind::Terminal,
+                matches!(request.process(), GuestProcess::LoginShell),
+            ) {
+                self.fail(failure);
+            }
+            Some(&*account)
+        } else {
+            if linux::effective_uid() != 0 {
+                self.fail(WorkerFailure::new(
+                    WorkerStage::Identity,
+                    crate::linux::uapi::errno::EPERM,
+                ));
+            }
+            None
+        };
         let mut execution_memory = match execution::ExecutionMemory::new(self.profile.capacities())
         {
             Ok(memory) => memory,
@@ -139,7 +152,7 @@ impl<'a> WorkerBootstrap<'a> {
         fail(&status, execution.execute())
     }
 
-    fn await_start(mut self, account: &Account, packet: &mut [u8]) -> Descriptor {
+    fn await_start(mut self, account: Option<&Account>, packet: &mut [u8]) -> Descriptor {
         if let Err(errno) = StatusMessage::Prepared.send(&self.status) {
             fail(&self.status, WorkerFailure::new(WorkerStage::Start, errno));
         }
@@ -184,13 +197,22 @@ impl<'a> WorkerBootstrap<'a> {
                     Ok(challenge) => challenge,
                     Err(error) => fail(&self.status, identity_failure(error)),
                 };
-                let reply = match GuestIdentityReply::new(
-                    challenge,
-                    self.request.request(),
-                    account.username.as_str(),
-                    account.uid,
-                    account.gid,
-                ) {
+                let request = self.request.request();
+                let reply = match account {
+                    Some(account) => GuestIdentityReply::new(
+                        challenge,
+                        request,
+                        account.username.as_str(),
+                        account.uid,
+                        account.gid,
+                    ),
+                    None => GuestIdentityReply::login_launcher(
+                        challenge,
+                        request,
+                        linux::effective_gid(),
+                    ),
+                };
+                let reply = match reply {
                     Ok(reply) => reply,
                     Err(_) => fail(
                         &self.status,

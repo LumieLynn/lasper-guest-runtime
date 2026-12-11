@@ -5,9 +5,9 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::boxed::Box;
 
-const MARKER: FeatureSet = FeatureSet::from_bits(1 << 63);
+const MARKER: FeatureSet = FeatureSet::from_bits(1 << 62);
 
-pub(super) const fn fields(schema: SchemaId) -> super::codec::fields::SchemaFields {
+pub(super) const fn fields(schema: SchemaId) -> super::fields::SchemaFields {
     let required: &'static [&'static str] = match schema {
         SchemaId::TestPrepare => &["user", "execution", "process", "environment", "test_marker"],
         SchemaId::TestStart => &["broker_id", "preparation_id", "test_marker"],
@@ -43,22 +43,11 @@ pub(super) const fn fields(schema: SchemaId) -> super::codec::fields::SchemaFiel
             requires: MARKER,
         }],
     };
-    super::codec::fields::SchemaFields {
+    super::fields::SchemaFields {
         required,
         optional,
         gated,
     }
-}
-
-pub(super) fn has_marker(
-    profile: &ProtocolProfile,
-    kind: MessageKind,
-    direction: Direction,
-) -> bool {
-    matches!(
-        profile.schema(kind, direction).map(|schema| schema.codec),
-        Some(SchemaId::TestPrepare | SchemaId::TestStart | SchemaId::TestExit)
-    )
 }
 
 #[derive(Serialize)]
@@ -100,15 +89,13 @@ struct DecodePrepare<'a> {
     test_marker: bool,
 }
 
-pub(super) fn encode_prepare(
-    profile: &ProtocolProfile,
+pub(crate) fn encode_prepare(
     request: &PrepareRequest<'_>,
     output: &mut [u8],
 ) -> Result<usize, PayloadCodecError> {
-    request.validate_with(profile.capacities())?;
     crate::json::encode_json_payload(
         &EncodePrepare {
-            user: request.user(),
+            user: request.user().ok_or(PayloadCodecError::InvalidRequest)?,
             execution: request.execution(),
             process: request.process(),
             environment: request.environment(),
@@ -119,7 +106,7 @@ pub(super) fn encode_prepare(
     )
 }
 
-pub(super) fn decode_prepare<'a>(
+pub(crate) fn decode_prepare<'a>(
     profile: &ProtocolProfile,
     payload: &'a [u8],
     _: &mut [u8],
@@ -156,34 +143,8 @@ pub(super) fn decode_prepare<'a>(
     Ok(request)
 }
 
-pub(super) fn encode_prepare_frame(
-    profile: &ProtocolProfile,
-    frame: &PrepareRequestFrame<'_>,
-    output: &mut [u8],
-) -> Result<usize, PrepareFrameError> {
-    let payload =
-        output
-            .get_mut(CONTROL_FRAME_HEADER_BYTES..)
-            .ok_or(PrepareFrameError::Payload(
-                PayloadCodecError::OutputTooSmall,
-            ))?;
-    let length =
-        encode_prepare(profile, frame.request(), payload).map_err(PrepareFrameError::Payload)?;
-    let header = ControlFrameHeader::new_with_version(
-        profile.version(),
-        MessageKind::PrepareRequest,
-        frame.request_id(),
-        length as u32,
-        0,
-    )
-    .map_err(PrepareFrameError::Header)?;
-    profile.validate_prepare_header(header)?;
-    output[..CONTROL_FRAME_HEADER_BYTES].copy_from_slice(&header.encode());
-    Ok(CONTROL_FRAME_HEADER_BYTES + length)
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(super) fn decode_prepare_into<'a, 's>(
+pub(crate) fn decode_prepare_into<'a, 's>(
     profile: &ProtocolProfile,
     storage: &'s mut PrepareDecodeStorage<'a>,
     header: ControlFrameHeader,
@@ -216,13 +177,10 @@ struct MarkedStart {
     test_marker: bool,
 }
 
-pub(super) fn encode_start_payload(
-    profile: &ProtocolProfile,
+pub(crate) fn encode_start_payload(
     start: &StartRequest,
     output: &mut [u8],
 ) -> Result<usize, PayloadCodecError> {
-    super::codec::validate_timeout(start, profile.capacities())
-        .map_err(|_| PayloadCodecError::InvalidRequest)?;
     crate::json::encode_json_payload(
         &MarkedStart {
             broker_id: start.broker_id(),
@@ -235,8 +193,7 @@ pub(super) fn encode_start_payload(
     )
 }
 
-pub(super) fn decode_start_payload(
-    profile: &ProtocolProfile,
+pub(crate) fn decode_start_payload(
     request: &PrepareRequestFrame<'_>,
     preparation: PreparationId,
     payload: &[u8],
@@ -252,51 +209,12 @@ pub(super) fn decode_start_payload(
     if wire.preparation_id != preparation {
         return Err(SessionPayloadError::PreparationMismatch);
     }
-    let start = StartRequest::new(
+    StartRequest::new(
         request,
         preparation,
         wire.terminal_size,
         wire.execution_timeout_ms,
-    )?;
-    super::codec::validate_timeout(&start, profile.capacities())?;
-    Ok(start)
-}
-
-pub(super) fn encode_start(
-    profile: &ProtocolProfile,
-    frame: &StartFrame,
-    output: &mut [u8],
-) -> Option<Result<(ControlFrameHeader, usize), SessionFrameError>> {
-    if !has_marker(profile, MessageKind::Start, Direction::HostToGuest) {
-        return None;
-    }
-    Some((|| {
-        let length = encode_start_payload(profile, frame.request(), output)
-            .map_err(|error| SessionFrameError::Payload(SessionPayloadError::Payload(error)))?;
-        envelope(profile, MessageKind::Start, frame.request_id(), length)
-    })())
-}
-
-pub(super) fn decode_start(
-    profile: &ProtocolProfile,
-    request_id: u64,
-    request: &PrepareRequestFrame<'_>,
-    preparation: PreparationId,
-    header: ControlFrameHeader,
-    payload: &[u8],
-    descriptors: usize,
-) -> Option<Result<StartFrame, SessionFrameError>> {
-    if !has_marker(profile, MessageKind::Start, Direction::HostToGuest) {
-        return None;
-    }
-    Some((|| {
-        check_envelope(header, payload, descriptors, request_id)?;
-        Ok(StartFrame::new(
-            request_id,
-            decode_start_payload(profile, request, preparation, payload)
-                .map_err(SessionFrameError::Payload)?,
-        ))
-    })())
+    )
 }
 
 #[derive(Deserialize, Serialize)]
@@ -313,68 +231,57 @@ struct MarkedExit {
     test_marker: bool,
 }
 
-pub(super) fn encode_exit(
+pub(crate) fn encode_exit(
     profile: &ProtocolProfile,
     frame: &ExitFrame,
     output: &mut [u8],
-) -> Option<Result<(ControlFrameHeader, usize), SessionFrameError>> {
-    if !has_marker(profile, MessageKind::Exit, Direction::GuestToHost) {
-        return None;
-    }
-    Some((|| {
-        let (broker_id, preparation_id) = frame.fixture_token();
-        let report = frame.report();
-        let wire = MarkedExit {
-            broker_id,
-            preparation_id,
-            execution: report.execution(),
-            exit: report.exit(),
-            cleanup: report.cleanup(),
-            reason: report.reason(),
-            failure: report.failure(),
-            test_marker: true,
-        };
-        let length = crate::json::encode_json_payload(&wire, output)
-            .map_err(|error| SessionFrameError::Payload(SessionPayloadError::Payload(error)))?;
-        envelope(profile, MessageKind::Exit, frame.request_id(), length)
-    })())
+) -> Result<(ControlFrameHeader, usize), SessionFrameError> {
+    let (broker_id, preparation_id) = frame.fixture_token();
+    let report = frame.report();
+    let wire = MarkedExit {
+        broker_id,
+        preparation_id,
+        execution: report.execution(),
+        exit: report.exit(),
+        cleanup: report.cleanup(),
+        reason: report.reason(),
+        failure: report.failure(),
+        test_marker: true,
+    };
+    let length = crate::json::encode_json_payload(&wire, output)
+        .map_err(|error| SessionFrameError::Payload(SessionPayloadError::Payload(error)))?;
+    envelope(profile, MessageKind::Exit, frame.request_id(), length)
 }
 
-pub(super) fn decode_exit(
-    profile: &ProtocolProfile,
+pub(crate) fn decode_exit(
     request: &PrepareRequestFrame<'_>,
     preparation: PreparationId,
     header: ControlFrameHeader,
     payload: &[u8],
     descriptors: usize,
-) -> Option<Result<ExitFrame, SessionFrameError>> {
-    if !has_marker(profile, MessageKind::Exit, Direction::GuestToHost) {
-        return None;
+) -> Result<ExitFrame, SessionFrameError> {
+    check_envelope(header, payload, descriptors, request.request_id())?;
+    let wire: MarkedExit = crate::json::decode_json_payload(payload)
+        .map_err(|error| SessionFrameError::Payload(SessionPayloadError::Payload(error)))?;
+    if !wire.test_marker {
+        return Err(SessionFrameError::Payload(
+            SessionPayloadError::InvalidResponse,
+        ));
     }
-    Some((|| {
-        check_envelope(header, payload, descriptors, request.request_id())?;
-        let wire: MarkedExit = crate::json::decode_json_payload(payload)
-            .map_err(|error| SessionFrameError::Payload(SessionPayloadError::Payload(error)))?;
-        if !wire.test_marker {
-            return Err(SessionFrameError::Payload(
-                SessionPayloadError::InvalidResponse,
-            ));
-        }
-        if wire.broker_id != request.broker_id() {
-            return Err(SessionFrameError::Payload(
-                SessionPayloadError::BrokerMismatch,
-            ));
-        }
-        if wire.preparation_id != preparation {
-            return Err(SessionFrameError::Payload(
-                SessionPayloadError::PreparationMismatch,
-            ));
-        }
-        let report = ExitReport::new(wire.execution, wire.exit, wire.cleanup, wire.reason)
-            .and_then(|report| report.with_failure(wire.failure))
-            .map_err(SessionFrameError::Payload)?;
-        ExitFrame::new(request, preparation, report).map_err(SessionFrameError::Payload)
-    })())
+    if wire.broker_id != request.broker_id() {
+        return Err(SessionFrameError::Payload(
+            SessionPayloadError::BrokerMismatch,
+        ));
+    }
+    if wire.preparation_id != preparation {
+        return Err(SessionFrameError::Payload(
+            SessionPayloadError::PreparationMismatch,
+        ));
+    }
+    let report = ExitReport::new(wire.execution, wire.exit, wire.cleanup, wire.reason)
+        .and_then(|report| report.with_failure(wire.failure))
+        .map_err(SessionFrameError::Payload)?;
+    ExitFrame::new(request, preparation, report).map_err(SessionFrameError::Payload)
 }
 
 fn envelope(
@@ -523,6 +430,7 @@ fn negotiated_schema_changes_prepare_start_and_exit_payloads() {
     )
     .unwrap();
     let mut output = [0; 8192];
+    let mut payload_only = [0; 8192];
     let mut scratch = [0; MAX_PREPARE_UNESCAPE_BYTES];
     for (selected, other, marked) in [(high, low, true), (low, high, false)] {
         let length = selected
@@ -530,6 +438,10 @@ fn negotiated_schema_changes_prepare_start_and_exit_payloads() {
             .unwrap();
         let header = ControlFrameHeader::decode(&output[..CONTROL_FRAME_HEADER_BYTES]).unwrap();
         let payload = &output[CONTROL_FRAME_HEADER_BYTES..length];
+        let payload_length = selected
+            .encode_prepare(prepare.request(), &mut payload_only)
+            .unwrap();
+        assert_eq!(payload, &payload_only[..payload_length]);
         assert_eq!(
             std::str::from_utf8(payload)
                 .unwrap()
@@ -551,6 +463,10 @@ fn negotiated_schema_changes_prepare_start_and_exit_payloads() {
             .decode_prepare_frame(remapped, payload, 0, prepare.broker_id(), &mut scratch)
             .is_err());
         let (header, length) = selected.encode_start_frame(&start, &mut output).unwrap();
+        let payload_length = selected
+            .encode_start_payload(start.request(), &mut payload_only)
+            .unwrap();
+        assert_eq!(&output[..length], &payload_only[..payload_length]);
         assert_eq!(
             std::str::from_utf8(&output[..length])
                 .unwrap()
@@ -717,7 +633,7 @@ fn selected_capacities_apply_before_submission_and_during_decoding() {
     let length = high.encode_prepare(prepare.request(), &mut bytes).unwrap();
     let mut scratch = [0; MAX_PREPARE_UNESCAPE_BYTES];
     high.decode_prepare(&bytes[..length], &mut scratch).unwrap();
-    let length = prepare.request().encode_payload(&mut bytes).unwrap();
+    let length = crate::json::encode_json_payload(prepare.request(), &mut bytes).unwrap();
     assert_eq!(
         low.decode_prepare(&bytes[..length], &mut scratch)
             .unwrap_err(),
@@ -725,10 +641,11 @@ fn selected_capacities_apply_before_submission_and_during_decoding() {
     );
 
     let value = "x".repeat(2000);
-    let limited = NegotiatedProtocol {
-        limits: EnforcedControlLimits::new(ControlLimits::new(4096, 4).unwrap()),
-        ..high
-    };
+    let limited = NegotiatedProtocol::fixture(
+        high.profile(),
+        high.features(),
+        ControlLimits::new(4096, 4).unwrap(),
+    );
     let argv = ["/bin/true", value.as_str(), value.as_str()];
     let prepare = PrepareRequestFrame::new(
         11,

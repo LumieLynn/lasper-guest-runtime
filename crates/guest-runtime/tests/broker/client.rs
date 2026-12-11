@@ -25,6 +25,13 @@ pub fn hello_managed(stream: &mut UnixStream) -> BrokerId {
 
 fn hello_with(stream: &mut UnixStream, features: FeatureSet) -> BrokerId {
     let request = HelloRequest::new(features, ControlLimits::CURRENT).unwrap();
+    exchange_hello(stream, request).0
+}
+
+pub fn exchange_hello(
+    stream: &mut UnixStream,
+    request: HelloRequest,
+) -> (BrokerId, NegotiatedProtocol) {
     let mut bytes = [0; HELLO_PAYLOAD_BUFFER_BYTES];
     let length = request.encode_payload(&mut bytes).unwrap();
     let header = ControlFrameHeader::new_with_version(
@@ -46,10 +53,10 @@ fn hello_with(stream: &mut UnixStream, features: FeatureSet) -> BrokerId {
         .unwrap();
     let response =
         HelloResponse::decode_payload(&bytes[..header.payload_bytes() as usize]).unwrap();
-    request
+    let protocol = request
         .negotiate_protocol(header.protocol_version(), response)
         .unwrap();
-    response.broker_id()
+    (response.broker_id(), protocol)
 }
 
 pub fn request(stream: &UnixStream, broker: BrokerId) -> PrepareRequestFrame<'static> {

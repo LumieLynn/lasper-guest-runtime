@@ -1,7 +1,10 @@
 use lasper_guest_host_transport::{
-    ClientOptions, DetachedProcessSpec, GuestClient, PrepareCapacityError, PrepareError,
-    ProcessSpec, Program, SessionPhase, StartOptions, StartSubmission, Stdio, TerminalSize,
+    ClientOptions, DetachedProcessSpec, ExtensionUnavailable as ApiUnavailable, GuestClient,
+    LoginPrepareError, LoginSpec, LoginTerminal, PrepareCapacityError, PrepareError, ProcessSpec,
+    Program, SessionPhase, StartOptions, StartSubmission, Stdio, TerminalSize,
 };
+use lasper_guest_protocol::extension::login::FeatureSet as LoginFeatures;
+use lasper_guest_protocol::extension::{login, ExtensionRequest, Selection, REQUEST_BYTES};
 use lasper_guest_protocol::{
     BrokerId, ControlFrameHeader, ControlLimits, ExecutionKind, FeatureSet, GuestProcess,
     HelloOffer, HelloRequest, HelloResponse, MessageKind, PrepareRequest, ProcessEnvironment,
@@ -257,6 +260,138 @@ async fn prepare_declares_the_capabilities_of_a_timed_detached_start_in_hello() 
 }
 
 #[tokio::test]
+async fn prepare_login_negotiates_terminal_environment_and_retains_unavailability() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (term, expected) in [
+        (None, None),
+        (Some("vt100"), Some(ApiUnavailable::MissingFeatures)),
+        (None, Some(ApiUnavailable::NegotiationUnsupported)),
+        (None, Some(ApiUnavailable::Disabled)),
+        (None, Some(ApiUnavailable::MissingDependencies)),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint = directory.path().join("broker.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        let client = GuestClient::new(
+            target::current_target().await,
+            ClientOptions {
+                endpoint: endpoint.to_str().unwrap().into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let required = if term.is_some() {
+            LoginFeatures::MANAGED_LIFETIME.union(LoginFeatures::TERMINAL_ENVIRONMENT)
+        } else {
+            LoginFeatures::MANAGED_LIFETIME
+        }
+        .into_wire();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let prepare = client.prepare_login(
+            LoginSpec {
+                size: TerminalSize::new(80, 24).unwrap(),
+                terminal: LoginTerminal {
+                    term: term.map(str::to_owned),
+                    ..Default::default()
+                },
+            },
+            deadline,
+        );
+        let guest = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0; CONTROL_FRAME_HEADER_BYTES];
+            stream.read_exact(&mut header).await.unwrap();
+            let hello_header = ControlFrameHeader::decode(&header).unwrap();
+            assert_eq!(hello_header.kind(), MessageKind::HelloRequest);
+            let mut payload = [0; HELLO_PAYLOAD_BUFFER_BYTES];
+            let length = hello_header.payload_bytes() as usize;
+            stream.read_exact(&mut payload[..length]).await.unwrap();
+            let request = HelloRequest::decode_payload(&payload[..length]).unwrap();
+            assert_eq!(request.required_features(), FeatureSet::WORKER_PIDFD);
+            let mut offer = HelloOffer::local(ControlLimits::CURRENT);
+            if expected == Some(ApiUnavailable::MissingDependencies) {
+                offer.supported_features = FeatureSet::WORKER_PIDFD;
+            }
+            if expected != Some(ApiUnavailable::NegotiationUnsupported) {
+                offer = offer.with_extension_negotiation();
+            }
+            let (reply, protocol) =
+                HelloResponse::accept(request, offer, BrokerId::new([1; 16])).unwrap();
+            let length = reply.encode_payload(&mut payload).unwrap();
+            let response = ControlFrameHeader::new_with_version(
+                hello_header.protocol_version(),
+                MessageKind::HelloResponse,
+                hello_header.request_id(),
+                length as u32,
+                0,
+            )
+            .unwrap();
+            stream.write_all(&response.encode()).await.unwrap();
+            stream.write_all(&payload[..length]).await.unwrap();
+
+            if !protocol.supports_extension_negotiation() {
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                return;
+            }
+
+            stream.read_exact(&mut header).await.unwrap();
+            let mut payload = [0; REQUEST_BYTES];
+            stream.read_exact(&mut payload).await.unwrap();
+            let request = ExtensionRequest::decode(
+                protocol,
+                ControlFrameHeader::decode(&header).unwrap(),
+                &payload,
+                hello_header.request_id(),
+            )
+            .unwrap();
+            assert_eq!(request.id(), login::DEFINITION.id());
+            assert!(request.offer().supported().contains(required));
+            assert_eq!(request.offer().required(), required);
+            let offered = (expected != Some(ApiUnavailable::Disabled))
+                .then_some(LoginFeatures::MANAGED_LIFETIME.capabilities());
+            let (selection, response, payload) =
+                request.encode_selection(protocol, offered).unwrap();
+            stream.write_all(&response.encode()).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+
+            if matches!(selection, Selection::Unavailable(_)) {
+                assert_eq!(
+                    stream.read(&mut [0]).await.unwrap(),
+                    0,
+                    "rejected selection sent Prepare"
+                );
+            } else {
+                let Selection::Selected(selected) = selection else {
+                    panic!("{selection:?}");
+                };
+                assert_eq!(
+                    LoginFeatures::selected(selected),
+                    Some(LoginFeatures::MANAGED_LIFETIME)
+                );
+                stream.read_exact(&mut header).await.unwrap();
+                let prepare = ControlFrameHeader::decode(&header).unwrap();
+                assert_eq!(prepare.kind(), MessageKind::PrepareRequest);
+                assert_eq!(prepare.request_id(), request.request_id() + 1);
+                let mut payload = vec![0; prepare.payload_bytes() as usize];
+                stream.read_exact(&mut payload).await.unwrap();
+            }
+        };
+        let (result, ()) =
+            tokio::time::timeout_at(deadline, async { tokio::join!(prepare, guest) })
+                .await
+                .unwrap();
+        if let Some(expected) = expected {
+            assert!(
+                matches!(result, Err(LoginPrepareError::Unavailable(reason)) if reason == expected)
+            );
+        } else {
+            assert!(matches!(result, Err(LoginPrepareError::Prepare(_))));
+        }
+    }
+}
+
+#[tokio::test]
 async fn prepare_capacity_is_checked_after_hello_before_any_prepare_byte() {
     // An escaped value makes the frame budget differ from the environment budget.
     for (frame_bytes, descriptors, expected) in [
@@ -305,7 +440,11 @@ async fn prepare_capacity_is_checked_after_hello_before_any_prepare_byte() {
             let request = HelloRequest::decode_payload(&payload).unwrap();
             assert_eq!(
                 request,
-                HelloRequest::new(request.required_features(), request.limits()).unwrap()
+                HelloRequest::from_offer(
+                    HelloOffer::local(request.limits()).with_extension_negotiation(),
+                    FeatureSet::WORKER_PIDFD,
+                )
+                .unwrap()
             );
             let (response, _) = HelloResponse::accept(
                 request,

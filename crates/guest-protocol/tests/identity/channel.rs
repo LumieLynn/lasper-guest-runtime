@@ -4,6 +4,55 @@ use super::*;
 use crate::{ExecutionKind, GuestProcess, ProcessEnvironment};
 
 #[test]
+fn login_identity_proves_only_the_root_launcher() {
+    let login = PrepareRequest::managed_login(
+        ProcessEnvironment::default(),
+        crate::TerminalSize::new(80, 24).unwrap(),
+    )
+    .unwrap();
+    let shell = PrepareRequest::new(
+        "alice",
+        ExecutionKind::Piped,
+        GuestProcess::LoginShell,
+        ProcessEnvironment::default(),
+        None,
+    )
+    .unwrap();
+    let challenge =
+        IdentityChallenge::new(PreparationId::new([1; 16]), [2; IDENTITY_CHALLENGE_BYTES]);
+    let reply = GuestIdentityReply::login_launcher(challenge, &login, 5).unwrap();
+    assert_eq!(reply.guest_uid(), 0);
+    assert_eq!(reply.guest_gid(), 5);
+    assert_eq!(reply.guest_user(), None);
+    assert!(reply.is_login_launcher());
+    let mut bytes = [0; 1024];
+    let length = reply.encode_packet(&mut bytes).unwrap();
+    assert_eq!(
+        GuestIdentityReply::decode_for(&bytes[..length], challenge, &login),
+        Ok(reply)
+    );
+    assert_eq!(
+        GuestIdentityReply::decode_for(&bytes[..length], challenge, &shell),
+        Err(IdentityChannelError::UserMismatch)
+    );
+    let forged = GuestIdentityReply {
+        guest_uid: 1000,
+        ..GuestIdentityReply::login_launcher(challenge, &login, 5).unwrap()
+    };
+    let length = forged.encode_packet(&mut bytes).unwrap();
+    assert_eq!(
+        GuestIdentityReply::decode_for(&bytes[..length], challenge, &login),
+        Err(IdentityChannelError::UserMismatch)
+    );
+    let reply = GuestIdentityReply::new(challenge, &shell, "alice", 1000, 1000).unwrap();
+    let length = reply.encode_packet(&mut bytes).unwrap();
+    assert_eq!(
+        GuestIdentityReply::decode_for(&bytes[..length], challenge, &login),
+        Err(IdentityChannelError::UserMismatch)
+    );
+}
+
+#[test]
 fn identity_packets_use_the_identity_capacity_and_preserve_buffer_errors() {
     let value =
         std::string::String::from_utf8(std::vec![b'x'; MAX_IDENTITY_MESSAGE_BYTES - 2]).unwrap();

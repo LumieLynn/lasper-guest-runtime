@@ -86,9 +86,9 @@ impl<'payload> IdentityWorker<'payload> {
 }
 
 /// A guest report whose IDs map to the kernel credentials of its live sender.
-/// The process has not yet been matched to a target machine. The account name
-/// matches the request, but its relationship to these IDs relies on the guest
-/// helper resolving and switching to that account correctly.
+/// The caller must also establish machine membership. For a named account the
+/// guest helper resolves the name to those IDs. A login launcher observation
+/// covers the root worker before the guest selects an account.
 #[derive(Debug)]
 pub struct WorkerIdentityObservation {
     reply: GuestIdentityReply,

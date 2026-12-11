@@ -450,7 +450,7 @@ async fn invalid_preparation_resources_close_the_received_identity_endpoint() {
             let mut bytes = [0; 512];
             let length = protocol.encode_ready(ready, &mut bytes).unwrap();
             let header = ControlFrameHeader::new_with_version(
-                lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
+                protocol.profile().version(),
                 MessageKind::PrepareReady,
                 ready.request_id(),
                 (length - CONTROL_FRAME_HEADER_BYTES) as u32,

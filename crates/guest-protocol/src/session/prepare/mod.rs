@@ -1,3 +1,5 @@
+//! Prepare requests, Ready replies and their bounded decode storage.
+
 use core::fmt;
 use heapless::{String, Vec};
 use serde::de::{Error, SeqAccess, Visitor};
@@ -11,10 +13,11 @@ use crate::{
     CONTROL_FRAME_HEADER_BYTES,
 };
 
+mod codec;
 mod environment;
 mod storage;
 #[cfg(test)]
-#[path = "../tests/prepare/codec.rs"]
+#[path = "../../../tests/prepare/codec.rs"]
 mod tests;
 mod wire;
 
@@ -41,7 +44,7 @@ pub enum ExecutionKind {
     Detached,
 }
 
-/// The process to create after the guest account has been resolved.
+/// The program and account-selection policy for a prepared worker.
 // The fixed argv view lets the no-allocator guest validate every argument.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize)]
@@ -49,6 +52,8 @@ pub enum ExecutionKind {
 pub enum GuestProcess<'a> {
     /// Runs the account's configured shell with login-shell `argv[0]`.
     LoginShell,
+    /// Starts the guest login program, which selects and authenticates the account.
+    ManagedLogin,
     Command(#[serde(borrow)] CommandArgv<'a>),
 }
 
@@ -443,7 +448,8 @@ impl<'de> Deserialize<'de> for TerminalSize {
 /// A process request whose I/O shape is fixed before worker creation.
 #[derive(Clone, Debug, Serialize)]
 pub struct PrepareRequest<'a> {
-    user: String<MAX_GUEST_USER_NAME_BYTES>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String<MAX_GUEST_USER_NAME_BYTES>>,
     execution: ExecutionKind,
     process: GuestProcess<'a>,
     environment: ProcessEnvironment<'a>,
@@ -462,7 +468,7 @@ impl<'a> PrepareRequest<'a> {
         initial_size: Option<TerminalSize>,
     ) -> Result<Self, PayloadCodecError> {
         let request = Self {
-            user: bounded_string(user)?,
+            user: Some(bounded_string(user)?),
             execution,
             process,
             environment,
@@ -472,29 +478,62 @@ impl<'a> PrepareRequest<'a> {
         Ok(request)
     }
 
+    pub fn managed_login(
+        environment: ProcessEnvironment<'a>,
+        size: TerminalSize,
+    ) -> Result<Self, PayloadCodecError> {
+        let request = Self {
+            user: None,
+            execution: ExecutionKind::Terminal,
+            process: GuestProcess::ManagedLogin,
+            environment,
+            initial_size: Some(size),
+        };
+        request.validate()?;
+        Ok(request)
+    }
+
     pub fn environment(&self) -> &ProcessEnvironment<'a> {
         &self.environment
     }
 
-    pub fn user(&self) -> &str {
-        self.user.as_str()
+    /// The account selected by the caller for a command or an attached shell.
+    pub fn user(&self) -> Option<&str> {
+        self.user.as_ref().map(String::as_str)
     }
 
     pub const fn execution(&self) -> ExecutionKind {
         self.execution
     }
 
+    pub const fn is_managed(&self) -> bool {
+        matches!(self.execution, ExecutionKind::Detached)
+            || matches!(self.process, GuestProcess::ManagedLogin)
+    }
+
     pub fn process(&self) -> &GuestProcess<'a> {
         &self.process
     }
 
-    pub const fn initial_size(&self) -> Option<TerminalSize> {
-        self.initial_size
+    pub(crate) const fn required_extension(&self) -> Option<crate::extension::ExtensionId> {
+        match self.process {
+            GuestProcess::ManagedLogin => Some(crate::extension::ExtensionId::LOGIN_SESSION),
+            GuestProcess::LoginShell | GuestProcess::Command(_) => None,
+        }
     }
 
-    pub(crate) fn encode_payload(&self, output: &mut [u8]) -> Result<usize, PayloadCodecError> {
-        self.validate()?;
-        encode_json_payload(self, output)
+    fn required_base_features(&self) -> Option<crate::FeatureSet> {
+        if let Some(extension) = self.required_extension() {
+            return extension.definition()?.base_features_for_prepare(self);
+        }
+        Some(match self.execution {
+            ExecutionKind::Detached => crate::FeatureSet::MANAGED_EXECUTION,
+            ExecutionKind::Terminal | ExecutionKind::Piped => crate::FeatureSet::EMPTY,
+        })
+    }
+
+    pub const fn initial_size(&self) -> Option<TerminalSize> {
+        self.initial_size
     }
 
     fn validate(&self) -> Result<(), PayloadCodecError> {
@@ -513,13 +552,32 @@ impl<'a> PrepareRequest<'a> {
         &self,
         capacities: &crate::ProfileCapacities,
     ) -> Result<(), PrepareRequestField> {
-        validate_user_name(self.user.as_str()).map_err(|_| PrepareRequestField::User)?;
-        if self.user.len() > capacities.user_name_bytes {
-            return Err(PrepareRequestField::User);
+        match (self.process(), self.user()) {
+            (GuestProcess::ManagedLogin, None) => {}
+            (GuestProcess::Command(_) | GuestProcess::LoginShell, Some(user)) => {
+                validate_user_name(user).map_err(|_| PrepareRequestField::User)?;
+                if user.len() > capacities.user_name_bytes {
+                    return Err(PrepareRequestField::User);
+                }
+            }
+            _ => return Err(PrepareRequestField::User),
         }
         self.environment
             .validate(capacities)
             .map_err(|_| PrepareRequestField::Environment)?;
+        if matches!(self.process, GuestProcess::ManagedLogin) {
+            if self.execution != ExecutionKind::Terminal {
+                return Err(PrepareRequestField::Stdio);
+            }
+            if !self
+                .environment
+                .entries()
+                .iter()
+                .all(EnvironmentEntry::is_terminal_setting)
+            {
+                return Err(PrepareRequestField::Environment);
+            }
+        }
         if let GuestProcess::Command(argv) = &self.process {
             argv.validate_with(capacities)
                 .map_err(|_| PrepareRequestField::Argv)?;
@@ -698,22 +756,6 @@ impl<'a> PrepareRequestFrame<'a> {
         &self.request
     }
 
-    /// Encodes the header and JSON payload. The caller sends no descriptors.
-    pub(crate) fn encode_into_with_version(
-        &self,
-        version: crate::ProtocolVersion,
-        output: &mut [u8],
-    ) -> Result<usize, PrepareFrameError> {
-        encode_prepare_frame(
-            version,
-            PrepareRequest::KIND,
-            self.request_id,
-            0,
-            &self.request,
-            output,
-        )
-    }
-
     /// Checks the Prepare message kind and declared and received FD counts.
     /// Version and capacity checks belong to the connection's header validator.
     pub fn validate_header(
@@ -877,6 +919,24 @@ fn encode_prepare_frame<T: Serialize + ?Sized>(
     payload: &T,
     output: &mut [u8],
 ) -> Result<usize, PrepareFrameError> {
+    encode_frame_payload(
+        version,
+        kind,
+        request_id,
+        descriptor_count,
+        output,
+        |bytes| encode_json_payload(payload, bytes),
+    )
+}
+
+fn encode_frame_payload(
+    version: crate::ProtocolVersion,
+    kind: MessageKind,
+    request_id: u64,
+    descriptor_count: u16,
+    output: &mut [u8],
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, PayloadCodecError>,
+) -> Result<usize, PrepareFrameError> {
     if output.len() < CONTROL_FRAME_HEADER_BYTES {
         return Err(PrepareFrameError::Frame(
             ControlFrameError::OutputTooSmall {
@@ -885,8 +945,8 @@ fn encode_prepare_frame<T: Serialize + ?Sized>(
             },
         ));
     }
-    let payload_bytes = encode_json_payload(payload, &mut output[CONTROL_FRAME_HEADER_BYTES..])
-        .map_err(PrepareFrameError::Payload)?;
+    let payload_bytes =
+        encode(&mut output[CONTROL_FRAME_HEADER_BYTES..]).map_err(PrepareFrameError::Payload)?;
     let header = ControlFrameHeader::new_with_version(
         version,
         kind,

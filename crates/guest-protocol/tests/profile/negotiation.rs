@@ -1,5 +1,6 @@
 extern crate std;
 use super::*;
+use crate::{ControlLimits, FeatureSet, HelloRequest, ProtocolVersion};
 
 #[test]
 fn artifact_metadata_aggregates_the_same_profiles_for_every_field() {
@@ -201,7 +202,7 @@ fn check_established_frame_versions(minor: u16) {
             &mut [0; MAX_PREPARE_UNESCAPE_BYTES],
         )
         .unwrap();
-    assert_eq!(decoded.request().user(), "root");
+    assert_eq!(decoded.request().user(), Some("root"));
     drop(decoded);
     let mut headers = std::vec![(Direction::HostToGuest, prepare.header())];
     let ready = frame

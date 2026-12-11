@@ -135,7 +135,7 @@ fn partial_prepare(privileged: bool) {
         .unwrap();
     let request = client::request(ExecutionKind::Piped, &["/bin/true"]);
     let header = ControlFrameHeader::new_with_version(
-        lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
+        super::client::protocol().profile().version(),
         MessageKind::PrepareRequest,
         request.request_id(),
         100,
@@ -174,7 +174,7 @@ fn rejection(privileged: bool, name: &str, errno: Option<i32>) {
     let mut header = ControlFrameHeader::decode(&bytes[..CONTROL_FRAME_HEADER_BYTES]).unwrap();
     let payload = if name == "malformed-prepare" {
         header = ControlFrameHeader::new_with_version(
-            lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
+            super::client::protocol().profile().version(),
             MessageKind::PrepareRequest,
             request.request_id(),
             1,

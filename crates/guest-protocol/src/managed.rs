@@ -1,7 +1,7 @@
 //! Requests and responses for the broker's session management endpoint.
 //!
-//! A response starts with a broker ID and a status count. A successful Inspect
-//! adds the command preview and execution timeout after its single status.
+//! A response starts with a broker ID and a status count. Inspect appends
+//! command details when its single status describes a detached command.
 
 use crate::{BrokerId, ExitReason, PreparationId};
 
@@ -11,9 +11,9 @@ pub const RESPONSE_HEADER_BYTES: usize = 24;
 pub const COMMAND_PREVIEW_BYTES: usize = 1024;
 pub const COMMAND_PREVIEW_HEADER_BYTES: usize = 3;
 pub const EXECUTION_TIMEOUT_BYTES: usize = 9;
-pub const INSPECTION_PREFIX_BYTES: usize = STATUS_BYTES + COMMAND_PREVIEW_HEADER_BYTES;
+const COMMAND_INSPECTION_PREFIX_BYTES: usize = STATUS_BYTES + COMMAND_PREVIEW_HEADER_BYTES;
 pub const INSPECTION_MAX_BYTES: usize =
-    INSPECTION_PREFIX_BYTES + COMMAND_PREVIEW_BYTES + EXECUTION_TIMEOUT_BYTES;
+    COMMAND_INSPECTION_PREFIX_BYTES + COMMAND_PREVIEW_BYTES + EXECUTION_TIMEOUT_BYTES;
 const MAGIC: [u8; 4] = *b"LGS3";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,11 +126,18 @@ pub enum Tree {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status {
     pub preparation: PreparationId,
+    pub kind: ManagedKind,
     pub launch: Launch,
     pub primary: Option<crate::ExitStatus>,
     pub tree: Tree,
     /// The guardian's cleanup cause, when cleanup has begun.
     pub reason: Option<ExitReason>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagedKind {
+    DetachedCommand,
+    LoginSession,
 }
 
 /// The execution timeout state exposed by a managed execution inspection.
@@ -274,65 +281,115 @@ impl CommandPreview {
     }
 }
 
+/// The kind-specific details of a managed execution.
+#[allow(clippy::large_enum_variant)] // Keep the bounded preview inline in the guest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InspectionDetails {
+    DetachedCommand {
+        command: Option<CommandPreview>,
+        execution_timeout: ExecutionTimeout,
+    },
+    LoginSession,
+}
+
 /// Body of an Inspect response that found an execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Inspection {
     pub status: Status,
-    pub command: Option<CommandPreview>,
-    pub execution_timeout: ExecutionTimeout,
+    pub details: InspectionDetails,
 }
 
 impl Inspection {
+    /// Bytes needed to determine the complete length of this kind of Inspect body.
+    pub const fn prefix_len(kind: ManagedKind) -> usize {
+        match kind {
+            ManagedKind::DetachedCommand => COMMAND_INSPECTION_PREFIX_BYTES,
+            ManagedKind::LoginSession => STATUS_BYTES,
+        }
+    }
+
     pub fn encoded_len(&self) -> usize {
-        let command_length = self
-            .command
-            .as_ref()
-            .map_or(0, |command| command.as_bytes().len());
-        INSPECTION_PREFIX_BYTES + command_length + EXECUTION_TIMEOUT_BYTES
+        match &self.details {
+            InspectionDetails::DetachedCommand { command, .. } => {
+                COMMAND_INSPECTION_PREFIX_BYTES
+                    + command
+                        .as_ref()
+                        .map_or(0, |command| command.as_bytes().len())
+                    + EXECUTION_TIMEOUT_BYTES
+            }
+            InspectionDetails::LoginSession => STATUS_BYTES,
+        }
     }
 
     pub fn encode_into(&self, output: &mut [u8]) -> Option<usize> {
         let encoded_length = self.encoded_len();
         let output = output.get_mut(..encoded_length)?;
-        let command_end = encoded_length - EXECUTION_TIMEOUT_BYTES;
-        output[..STATUS_BYTES].copy_from_slice(&self.status.encode());
-        let command_bytes = &mut output[STATUS_BYTES..command_end];
-        if let Some(command) = &self.command {
-            command.encode_into(command_bytes)?;
-        } else {
-            command_bytes.fill(0);
+        let (status, details) = output.split_at_mut(STATUS_BYTES);
+        match (self.status.kind, &self.details) {
+            (
+                ManagedKind::DetachedCommand,
+                InspectionDetails::DetachedCommand {
+                    command,
+                    execution_timeout,
+                },
+            ) => {
+                let (command_bytes, timeout) =
+                    details.split_at_mut(details.len() - EXECUTION_TIMEOUT_BYTES);
+                if let Some(command) = command {
+                    command.encode_into(command_bytes)?;
+                } else {
+                    command_bytes.fill(0);
+                }
+                timeout.copy_from_slice(&execution_timeout.encode());
+            }
+            (ManagedKind::LoginSession, InspectionDetails::LoginSession) => {}
+            _ => return None,
         }
-        output[command_end..].copy_from_slice(&self.execution_timeout.encode());
+        status.copy_from_slice(&self.status.encode());
         Some(encoded_length)
     }
 
-    /// Determines the body size from its fixed status and command-preview prefix.
+    /// Determines the body size once `prefix_len` bytes have been received.
     pub fn encoded_len_from_prefix(prefix: &[u8]) -> Option<usize> {
-        if prefix.len() != INSPECTION_PREFIX_BYTES {
+        let status = Status::decode(prefix.get(..STATUS_BYTES)?.try_into().ok()?)?;
+        Self::validate_length(status.kind, prefix)
+    }
+
+    fn validate_length(kind: ManagedKind, prefix: &[u8]) -> Option<usize> {
+        let prefix_length = Self::prefix_len(kind);
+        if prefix.len() != prefix_length {
             return None;
         }
-        let (command_length, _) = CommandPreview::decode_header(&prefix[STATUS_BYTES..])?;
-        Some(INSPECTION_PREFIX_BYTES + command_length + EXECUTION_TIMEOUT_BYTES)
+        match kind {
+            ManagedKind::DetachedCommand => {
+                let (length, _) = CommandPreview::decode_header(&prefix[STATUS_BYTES..])?;
+                Some(prefix_length + length + EXECUTION_TIMEOUT_BYTES)
+            }
+            ManagedKind::LoginSession => Some(prefix_length),
+        }
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let prefix = bytes.get(..INSPECTION_PREFIX_BYTES)?;
-        let encoded_length = Self::encoded_len_from_prefix(prefix)?;
+        let status = Status::decode(bytes.first_chunk().copied()?)?;
+        let prefix = bytes.get(..Self::prefix_len(status.kind))?;
+        let encoded_length = Self::validate_length(status.kind, prefix)?;
         if bytes.len() != encoded_length {
             return None;
         }
-
-        let status = Status::decode(prefix[..STATUS_BYTES].try_into().ok()?)?;
-        let command_end = encoded_length - EXECUTION_TIMEOUT_BYTES;
-        let command = CommandPreview::decode(&bytes[STATUS_BYTES..command_end])?;
-        let execution_timeout =
-            ExecutionTimeout::decode(bytes[command_end..encoded_length].try_into().ok()?)?;
-
-        Some(Self {
-            status,
-            command: (!command.is_empty()).then_some(command),
-            execution_timeout,
-        })
+        let details = match status.kind {
+            ManagedKind::DetachedCommand => {
+                let command_end = encoded_length - EXECUTION_TIMEOUT_BYTES;
+                let command = CommandPreview::decode(&bytes[STATUS_BYTES..command_end])?;
+                let execution_timeout =
+                    ExecutionTimeout::decode(bytes[command_end..].try_into().ok()?)?;
+                InspectionDetails::DetachedCommand {
+                    command: (!command.is_empty()).then_some(command),
+                    execution_timeout,
+                }
+            }
+            ManagedKind::LoginSession => InspectionDetails::LoginSession,
+        };
+        Some(Self { status, details })
     }
 }
 
@@ -380,16 +437,24 @@ impl Status {
             Some(ExitReason::SupervisorStopped) => 14,
             Some(ExitReason::ExecutionTimedOut) => 15,
         };
+        bytes[25] = match self.kind {
+            ManagedKind::DetachedCommand => 0,
+            ManagedKind::LoginSession => 1,
+        };
         bytes
     }
 
     pub fn decode(bytes: [u8; STATUS_BYTES]) -> Option<Self> {
-        if bytes[25..].iter().any(|&byte| byte != 0) || (bytes[16] != 3 && bytes[17..21] != [0; 4])
-        {
+        if bytes[26] != 0 || (bytes[16] != 3 && bytes[17..21] != [0; 4]) {
             return None;
         }
         Some(Self {
             preparation: PreparationId::new(bytes[..16].try_into().ok()?),
+            kind: match bytes[25] {
+                0 => ManagedKind::DetachedCommand,
+                1 => ManagedKind::LoginSession,
+                _ => return None,
+            },
             launch: match bytes[16] {
                 0 => Launch::Preparing,
                 1 => Launch::Starting,

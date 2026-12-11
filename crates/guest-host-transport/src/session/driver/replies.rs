@@ -189,12 +189,11 @@ impl Owner<'_> {
     }
 
     fn exit(&mut self, frame: ReceivedControlFrame) -> Result<(), BrokerSessionError> {
-        let exit = self.decode_exit(frame)?;
-        self.wire_state
-            .exit(self.request.request_id(), exit.is_final())
-            .map_err(crate::session::wire::sequence)?;
+        let exit = self.observe_exit(frame)?;
         let phase = if exit.is_final() {
             SessionPhase::Finished
+        } else if exit.cleanup() == lasper_guest_protocol::CleanupStatus::Draining {
+            SessionPhase::Accepted
         } else {
             self.limit_cleanup_observation(Instant::now() + self.timeouts.cleanup_observation);
             SessionPhase::Closing
@@ -232,17 +231,27 @@ impl Owner<'_> {
         Ok(())
     }
 
-    pub(super) fn decode_exit(
-        &self,
+    pub(super) fn observe_exit(
+        &mut self,
         frame: ReceivedControlFrame,
     ) -> Result<ExitReport, BrokerSessionError> {
-        let exit = self.hello.protocol().decode_exit(
-            &self.request,
-            self.token.preparation_id(),
-            frame.header(),
-            frame.payload(),
-            frame.descriptors().len(),
-        )?;
-        Ok(exit.report())
+        let report = self
+            .hello
+            .protocol()
+            .decode_exit(
+                &self.request,
+                self.token.preparation_id(),
+                frame.header(),
+                frame.payload(),
+                frame.descriptors().len(),
+            )?
+            .report();
+        self.wire_state
+            .exit(self.request.request_id(), report.cleanup())
+            .map_err(crate::session::wire::sequence)?;
+        if let Some(launcher_exit) = &self.launcher_exit {
+            launcher_exit.record(report);
+        }
+        Ok(report)
     }
 }

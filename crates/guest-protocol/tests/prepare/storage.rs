@@ -86,7 +86,7 @@ fn maximum_prepare_stays_in_its_slots_and_borrows_the_payload() {
     assert_eq!(decoded as *const _ as usize, base + REQUEST_SLOT_BYTES);
     assert_eq!(
         decoded.request().user(),
-        "u".repeat(MAX_GUEST_USER_NAME_BYTES)
+        Some("u".repeat(MAX_GUEST_USER_NAME_BYTES).as_str())
     );
     assert_eq!(decoded.request().initial_size(), request.initial_size());
     let GuestProcess::Command(argv) = decoded.request().process() else {

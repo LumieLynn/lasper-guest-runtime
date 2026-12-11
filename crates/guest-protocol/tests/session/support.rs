@@ -4,13 +4,16 @@ use lasper_guest_protocol::{
 };
 
 pub fn protocol() -> lasper_guest_protocol::NegotiatedProtocol {
+    let mut offer =
+        lasper_guest_protocol::HelloOffer::local(lasper_guest_protocol::ControlLimits::CURRENT);
+    offer.protocols.max_minor = 0;
     lasper_guest_protocol::negotiate_hello(
         lasper_guest_protocol::HelloRequest::new(
             lasper_guest_protocol::FeatureSet::EMPTY,
             lasper_guest_protocol::ControlLimits::CURRENT,
         )
         .unwrap(),
-        lasper_guest_protocol::HelloOffer::local(lasper_guest_protocol::ControlLimits::CURRENT),
+        offer,
     )
     .unwrap()
 }

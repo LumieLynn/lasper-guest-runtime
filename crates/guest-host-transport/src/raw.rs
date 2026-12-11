@@ -3,7 +3,7 @@
 //! These types expose request IDs, wire frames and descriptor roles. Callers
 //! assemble the checks themselves; ordinary execution uses GuestClient and Session.
 
-pub use crate::connection::BrokerConnection;
+pub use crate::connection::{BrokerConnection, ExtensionSelectError};
 pub use crate::identity::{
     IdentityPeerCredentials, IdentityWorker, UnixIdentityChannel, WorkerProcess,
 };

@@ -37,7 +37,7 @@ fn accepted_worker_hello_keeps_negotiation_checks_and_limits() {
     );
     assert_eq!(
         accepted.response().features(),
-        FeatureSet::WORKER_PIDFD.union(FeatureSet::EXECUTION_TIMEOUT)
+        request.offer().base_features()
     );
     assert_eq!(accepted.limits().get(), request.limits());
     assert_eq!(

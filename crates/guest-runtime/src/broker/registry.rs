@@ -1,6 +1,6 @@
 use core::fmt::Write;
 use lasper_guest_protocol::{
-    managed::{CommandPreview, Inspection, Status, Tree},
+    managed::{CommandPreview, Inspection, InspectionDetails, ManagedKind, Status, Tree},
     PreparationId,
 };
 
@@ -22,9 +22,8 @@ const RETAINED: usize = 64;
 // the orphan scan from walking the entire registry for every direct child.
 pub(super) struct Registry {
     guardians: MappedVec<Guardian>,
-    // Keep previews out of retained status slots. Allocate entries only when a
-    // managed execution reports a command.
-    commands: MappedVec<CommandRecord>,
+    // Keep previews out of the status table so only detached commands use them.
+    commands: CommandPreviews,
     retained: [Option<ManagedStatus>; RETAINED],
     next_retained: usize,
 }
@@ -42,23 +41,73 @@ struct Guardian {
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum CommandOwner {
+enum MetadataOwner {
     Guardian(i32),
-    // Retained previews use slot IDs so a reused guardian PID cannot select them.
+    // Retained metadata uses slot IDs so a reused guardian PID cannot select it.
     Retained(usize),
 }
 
 #[derive(Clone, Copy)]
 struct CommandRecord {
-    owner: CommandOwner,
+    owner: MetadataOwner,
     preview: CommandPreview,
+}
+
+struct CommandPreviews(MappedVec<CommandRecord>);
+
+impl CommandPreviews {
+    const fn new() -> Self {
+        Self(MappedVec::new())
+    }
+
+    fn get(&self, owner: MetadataOwner) -> Option<CommandPreview> {
+        self.0
+            .binary_search_by_key(&owner, |record| record.owner)
+            .ok()
+            .map(|index| self.0[index].preview)
+    }
+
+    fn insert(&mut self, owner: MetadataOwner, preview: CommandPreview) -> Result<(), i32> {
+        match self.0.binary_search_by_key(&owner, |record| record.owner) {
+            Ok(index) => self.0[index].preview = preview,
+            Err(index) => {
+                self.0.reserve_capacity(self.0.len() + 1)?;
+                self.0.insert(index, CommandRecord { owner, preview });
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, owner: MetadataOwner) -> Option<CommandPreview> {
+        let index = self
+            .0
+            .binary_search_by_key(&owner, |record| record.owner)
+            .ok()?;
+        Some(self.0.remove(index).preview)
+    }
+
+    fn retain(&mut self, owner: MetadataOwner, slot: usize) {
+        let retained = MetadataOwner::Retained(slot);
+        self.remove(retained);
+        if let Some(preview) = self.remove(owner) {
+            let index = self.0.partition_point(|record| record.owner < retained);
+            // Removing the active record frees the slot needed for reinsertion.
+            self.0.insert(
+                index,
+                CommandRecord {
+                    owner: retained,
+                    preview,
+                },
+            );
+        }
+    }
 }
 
 impl Registry {
     pub(super) const fn new() -> Self {
         Self {
             guardians: MappedVec::new(),
-            commands: MappedVec::new(),
+            commands: CommandPreviews::new(),
             retained: [None; RETAINED],
             next_retained: 0,
         }
@@ -91,27 +140,27 @@ impl Registry {
             return false;
         };
         let mut guardian = self.guardians.remove(index);
-        if let Some(preview) = guardian.advance() {
-            self.remember_command(pid, preview);
+        if let Some(command) = guardian.advance() {
+            self.remember_command(pid, command);
         }
+        let owner = MetadataOwner::Guardian(pid);
         if let Some(mut execution) = guardian.execution {
             if execution.status.tree != Tree::Complete {
                 execution.status.tree = Tree::GuardianLost;
             }
             let slot = self.next_retained;
-            self.remove_command(CommandOwner::Retained(slot));
-            self.retain_command(pid, slot);
+            self.commands.retain(owner, slot);
             self.retained[slot] = Some(execution);
             self.next_retained = (slot + 1) % RETAINED;
         } else {
-            self.remove_command(CommandOwner::Guardian(pid));
+            self.commands.remove(owner);
         }
         true
     }
 
     pub(super) fn reclaim_unused(&mut self, page_size: usize) {
         self.guardians.reclaim_unused(page_size);
-        self.commands.reclaim_unused(page_size);
+        self.commands.0.reclaim_unused(page_size);
     }
 
     pub(super) fn advance(&mut self, fds: &[PollFd]) {
@@ -124,8 +173,8 @@ impl Registry {
                 continue;
             }
             let pid = self.guardians[index].pid;
-            if let Some(preview) = self.guardians[index].advance() {
-                self.remember_command(pid, preview);
+            if let Some(command) = self.guardians[index].advance() {
+                self.remember_command(pid, command);
             }
         }
     }
@@ -155,18 +204,24 @@ impl Registry {
         let active = self.guardians.iter().filter_map(|child| {
             child
                 .execution
-                .map(|execution| (CommandOwner::Guardian(child.pid), execution))
+                .map(|execution| (MetadataOwner::Guardian(child.pid), execution))
         });
         let retained = self
             .retained()
-            .map(|(slot, execution)| (CommandOwner::Retained(slot), execution));
+            .map(|(slot, execution)| (MetadataOwner::Retained(slot), execution));
         let (owner, execution) = active
             .chain(retained)
             .find(|(_, execution)| execution.status.preparation == id)?;
+        let details = match execution.status.kind {
+            ManagedKind::DetachedCommand => InspectionDetails::DetachedCommand {
+                command: self.commands.get(owner),
+                execution_timeout: execution.timeout,
+            },
+            ManagedKind::LoginSession => InspectionDetails::LoginSession,
+        };
         Some(Inspection {
             status: execution.status,
-            command: self.command(owner),
-            execution_timeout: execution.timeout,
+            details,
         })
     }
 
@@ -194,60 +249,12 @@ impl Registry {
             .find(|status| status.preparation == id)
     }
 
-    fn command(&self, owner: CommandOwner) -> Option<CommandPreview> {
-        self.commands
-            .binary_search_by_key(&owner, |record| record.owner)
-            .ok()
-            .map(|index| self.commands[index].preview)
-    }
-
-    fn remember_command(&mut self, pid: i32, preview: CommandPreview) {
-        let owner = CommandOwner::Guardian(pid);
-        let index = match self
-            .commands
-            .binary_search_by_key(&owner, |record| record.owner)
-        {
-            Ok(index) => {
-                self.commands[index].preview = preview;
-                return;
-            }
-            Err(index) => index,
-        };
-        if let Err(errno) = self.commands.reserve_capacity(self.commands.len() + 1) {
+    fn remember_command(&mut self, pid: i32, command: CommandPreview) {
+        if let Err(errno) = self.commands.insert(MetadataOwner::Guardian(pid), command) {
             let _ = writeln!(
                 Diagnostic,
                 "lasper guest runtime: retain execution command preview (errno {errno})"
             );
-            return;
-        }
-        self.commands
-            .insert(index, CommandRecord { owner, preview });
-    }
-
-    fn retain_command(&mut self, pid: i32, slot: usize) {
-        let owner = CommandOwner::Guardian(pid);
-        let Ok(index) = self
-            .commands
-            .binary_search_by_key(&owner, |record| record.owner)
-        else {
-            return;
-        };
-        let mut command = self.commands.remove(index);
-        command.owner = CommandOwner::Retained(slot);
-        let index = self
-            .commands
-            .partition_point(|record| record.owner < command.owner);
-        // Re-keying an existing record keeps the command table within its
-        // reserved capacity, so completion does not allocate.
-        self.commands.insert(index, command);
-    }
-
-    fn remove_command(&mut self, owner: CommandOwner) {
-        if let Ok(index) = self
-            .commands
-            .binary_search_by_key(&owner, |record| record.owner)
-        {
-            self.commands.remove(index);
         }
     }
 
@@ -312,7 +319,7 @@ impl Reservation<'_> {
 
 impl Guardian {
     fn advance(&mut self) -> Option<CommandPreview> {
-        let mut preview = None;
+        let mut command = None;
         let mut bytes = [0; broker_channel::COMMAND_PACKET_BYTES];
         // Drain queued reports before reaping the guardian. Its final status
         // packet can arrive with the SIGCHLD notification.
@@ -323,24 +330,25 @@ impl Guardian {
                     [broker_channel::STATUS, payload @ ..]
                         if count == broker_channel::STATUS_PACKET_BYTES =>
                     {
-                        let Some(execution) = ManagedStatus::decode(payload) else {
+                        let Some(execution) = ManagedStatus::decode(payload).filter(|execution| {
+                            !self.command_received
+                                || execution.status.kind == ManagedKind::DetachedCommand
+                        }) else {
                             let _ = writeln!(
                                 Diagnostic,
                                 "lasper guest runtime: invalid managed status from guardian {}",
                                 self.pid
                             );
                             self.channel.take();
-                            return preview;
+                            return command;
                         };
                         self.observe(execution);
                         continue;
                     }
-                    [broker_channel::COMMAND, payload @ ..]
-                        if !self.command_received && self.execution.is_none() =>
-                    {
-                        if let Some(command) = CommandPreview::decode(payload) {
+                    packet if !self.command_received && self.execution.is_none() => {
+                        if let Some(received) = broker_channel::decode_command(packet) {
                             self.command_received = true;
-                            preview = Some(command);
+                            command = Some(received);
                             continue;
                         }
                     }
@@ -349,10 +357,10 @@ impl Guardian {
                 Err(_) => {}
             }
             self.channel.take();
-            return preview;
+            return command;
         }
         self.send_pending();
-        preview
+        command
     }
 
     fn send_pending(&mut self) {
@@ -383,6 +391,7 @@ impl Guardian {
     fn observe(&mut self, mut execution: ManagedStatus) {
         if let Some(previous) = self.execution {
             if previous.status.preparation != execution.status.preparation
+                || previous.status.kind != execution.status.kind
                 || previous.status.tree == Tree::Complete
             {
                 return;

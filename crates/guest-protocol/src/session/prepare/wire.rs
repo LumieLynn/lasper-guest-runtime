@@ -15,6 +15,7 @@ enum Field {
 #[serde(field_identifier, rename_all = "snake_case")]
 enum ProcessKind {
     LoginShell,
+    ManagedLogin,
     Command,
 }
 
@@ -86,7 +87,10 @@ impl<'a> WirePrepareRequest<'a> {
             }
         })?;
         decoder.end().map_err(|_| PayloadCodecError::InvalidJson)?;
-        let fields: &[&str] = if matches!(self.process, Some(ProcessKind::LoginShell)) {
+        let fields: &[&str] = if matches!(
+            self.process,
+            Some(ProcessKind::LoginShell | ProcessKind::ManagedLogin)
+        ) {
             &["execution", "process"]
         } else {
             &["execution"]
@@ -101,16 +105,21 @@ impl<'a> WirePrepareRequest<'a> {
         output: &mut PrepareRequest<'a>,
         capacities: &crate::ProfileCapacities,
     ) -> Result<(), PayloadCodecError> {
-        if workspace.fields & 0b1111 != 0b1111 {
+        // Account presence depends on the selected process. The context-free
+        // shape requires execution, process and environment for every Prepare.
+        if workspace.fields & 0b1110 != 0b1110 {
             return Err(PayloadCodecError::InvalidJson);
         }
-        output.user.clear();
-        for fragment in fragments(self.user.ok_or(PayloadCodecError::InvalidJson)?) {
-            match fragment.map_err(|_| PayloadCodecError::InvalidRequest)? {
-                EscapedStringFragment::NotEscaped(text) => output.user.push_str(text),
-                EscapedStringFragment::Escaped(ch) => output.user.push(ch),
+        output.user = None;
+        if let Some(user) = self.user {
+            let name = output.user.insert(String::new());
+            for fragment in fragments(user) {
+                match fragment.map_err(|_| PayloadCodecError::InvalidRequest)? {
+                    EscapedStringFragment::NotEscaped(text) => name.push_str(text),
+                    EscapedStringFragment::Escaped(ch) => name.push(ch),
+                }
+                .map_err(|_| PayloadCodecError::InvalidRequest)?;
             }
-            .map_err(|_| PayloadCodecError::InvalidRequest)?;
         }
         output.execution = self.execution.ok_or(PayloadCodecError::InvalidJson)?;
         output.initial_size = self
@@ -120,6 +129,7 @@ impl<'a> WirePrepareRequest<'a> {
             .transpose()?;
         match self.process.ok_or(PayloadCodecError::InvalidJson)? {
             ProcessKind::LoginShell => output.process = GuestProcess::LoginShell,
+            ProcessKind::ManagedLogin => output.process = GuestProcess::ManagedLogin,
             ProcessKind::Command => {
                 if !matches!(output.process, GuestProcess::Command(_)) {
                     output.process = GuestProcess::Command(CommandArgv::empty());
@@ -201,7 +211,11 @@ impl<'de: 'a, 'a> DeserializeSeed<'de> for ProcessSeed<'_, 'a> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
-        decoder.deserialize_enum("process", &["login_shell", "command"], self)
+        decoder.deserialize_enum(
+            "process",
+            &["login_shell", "managed_login", "command"],
+            self,
+        )
     }
 }
 
@@ -209,14 +223,14 @@ impl<'de: 'a, 'a> Visitor<'de> for ProcessSeed<'_, 'a> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("login_shell or a command")
+        formatter.write_str("login_shell, managed_login or a command")
     }
 
     fn visit_enum<A: EnumAccess<'de>>(self, access: A) -> Result<(), A::Error> {
         let (kind, variant) = access.variant::<ProcessKind>()?;
         self.0.process = Some(kind);
         match kind {
-            ProcessKind::LoginShell => variant.unit_variant(),
+            ProcessKind::LoginShell | ProcessKind::ManagedLogin => variant.unit_variant(),
             ProcessKind::Command => variant.newtype_variant_seed(ArgvSeed(&mut self.0.argv)),
         }
     }

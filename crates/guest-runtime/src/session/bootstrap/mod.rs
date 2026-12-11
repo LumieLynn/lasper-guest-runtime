@@ -26,6 +26,7 @@ pub struct GuardianBootstrap {
     broker: i32,
     broker_id: BrokerId,
     accepted_at_ms: u64,
+    booted: bool,
 }
 
 impl GuardianBootstrap {
@@ -52,6 +53,7 @@ impl GuardianBootstrap {
         broker: i32,
         broker_id: BrokerId,
         accepted_at_ms: u64,
+        booted: bool,
         entry: fn(GuardianContext) -> i32,
     ) -> ! {
         let initialized = BlockedSignals::block()
@@ -62,6 +64,7 @@ impl GuardianBootstrap {
                     broker,
                     broker_id,
                     accepted_at_ms,
+                    booted,
                 }
                 .initialize(signals)
             });
@@ -123,6 +126,7 @@ impl GuardianBootstrap {
             supervisor,
             self.broker_id,
             hello,
+            self.booted,
         ))
     }
 }

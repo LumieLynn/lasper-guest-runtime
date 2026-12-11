@@ -140,6 +140,7 @@ pub fn enter(entry: fn(GuardianContext) -> i32) -> ! {
             value("--broker-fd") as i32,
             lasper_guest_protocol::BrokerId::new([1; 16]),
             value("--accepted-at-ms"),
+            false,
             entry,
         )
     }

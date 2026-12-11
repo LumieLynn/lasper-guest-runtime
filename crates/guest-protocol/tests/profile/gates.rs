@@ -24,17 +24,13 @@ fn protocols(
         messages,
         ..baseline
     }));
-    let disabled = NegotiatedProtocol {
-        profile,
-        features: FeatureSet::WORKER_PIDFD,
-        limits: EnforcedControlLimits::new(ControlLimits::CURRENT),
-    };
     [
-        disabled,
-        NegotiatedProtocol {
-            features: disabled.features.union(FeatureSet::EXECUTION_TIMEOUT),
-            ..disabled
-        },
+        NegotiatedProtocol::fixture(profile, FeatureSet::WORKER_PIDFD, ControlLimits::CURRENT),
+        NegotiatedProtocol::fixture(
+            profile,
+            FeatureSet::WORKER_PIDFD.union(FeatureSet::EXECUTION_TIMEOUT),
+            ControlLimits::CURRENT,
+        ),
     ]
 }
 
@@ -221,10 +217,8 @@ fn payload_codecs_enforce_the_negotiated_frame_budget() {
         Direction::HostToGuest,
         "initial_size",
     );
-    let limited = NegotiatedProtocol {
-        limits: EnforcedControlLimits::new(ControlLimits::new(4096, 4).unwrap()),
-        ..enabled
-    };
+    let limits = ControlLimits::new(4096, 4).unwrap();
+    let limited = NegotiatedProtocol::fixture(enabled.profile(), enabled.features(), limits);
     let request = request(false);
     let mut bytes = [0; 8192];
     let length = enabled
@@ -267,10 +261,7 @@ fn payload_codecs_enforce_the_negotiated_frame_budget() {
         disabled.encode_start_payload(&start, &mut bytes),
         Err(PayloadCodecError::InvalidRequest)
     );
-    let limited = NegotiatedProtocol {
-        profile: enabled.profile,
-        ..limited
-    };
+    let limited = NegotiatedProtocol::fixture(enabled.profile(), enabled.features(), limits);
     bytes[length..].fill(b' ');
     assert!(limited
         .decode_start(&request, start.preparation_id(), &bytes[..boundary])

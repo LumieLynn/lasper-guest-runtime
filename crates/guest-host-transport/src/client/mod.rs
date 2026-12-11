@@ -6,6 +6,7 @@
 
 mod detached;
 mod error;
+mod login;
 mod management;
 mod options;
 mod request;
@@ -14,9 +15,13 @@ mod shell;
 
 pub use detached::{DetachedLaunchError, DetachedPreparation, DetachedStartError};
 pub use error::{PrepareCapacityError, PrepareError, RequestError};
+pub use login::{
+    LoginLauncherExit, LoginPreparation, LoginPrepareError, LoginSession, LoginSpec,
+    LoginStartError, LoginStartOutcome, LoginTerminal, LoginWaitError,
+};
 pub use management::{
-    CommandPreview, ExecutionInspection, ExecutionSummary, ExecutionTimeout, StopOutcome,
-    StopResult,
+    CommandPreview, ExecutionDetails, ExecutionInspection, ExecutionSummary, ExecutionTimeout,
+    StopOutcome, StopResult,
 };
 pub use options::{ClientOptions, ClientTimeouts, StartOptions, DEFAULT_ENDPOINT};
 pub use request::{DetachedProcessSpec, ProcessSpec, Program, Stdio};
@@ -184,6 +189,15 @@ impl GuestClient {
             .connect(deadline, required)
             .await
             .map_err(PrepareError::Connect)?;
+        self.prepare_on(connection, request, deadline).await
+    }
+
+    async fn prepare_on(
+        &self,
+        connection: BrokerConnection,
+        request: PrepareRequest<'_>,
+        deadline: Instant,
+    ) -> Result<(BrokerSession, RuntimeInfo), PrepareError> {
         let info = RuntimeInfo {
             hello: connection.hello(),
         };

@@ -26,8 +26,20 @@ impl EncodedPrepare {
         connection: &BrokerConnection,
         request: PrepareRequest<'_>,
     ) -> Result<Self, PrepareFrameError> {
+        if !connection.session_state().allows_prepare(&request) {
+            return Err(PrepareFrameError::Payload(
+                PayloadCodecError::InvalidRequest,
+            ));
+        }
         let hello = connection.hello();
-        let frame = connection.readiness().request_frame(2, request);
+        let request_id = connection
+            .session_state()
+            .last_request_id()
+            .checked_add(1)
+            .ok_or(PrepareFrameError::Payload(
+                PayloadCodecError::InvalidRequest,
+            ))?;
+        let frame = connection.readiness().request_frame(request_id, request);
         let maximum = hello.profile().capacities().max_control_frame_bytes as usize;
         let negotiated_max = hello.limits().get().max_control_frame_bytes() as usize;
         // Grow on demand so negotiated validation can report the exact frame size.

@@ -63,7 +63,7 @@ impl ExecutionMemory {
 
     pub(super) fn prepare<'a>(
         &'a mut self,
-        account: &'a Account,
+        account: Option<&'a Account>,
         request: &PrepareRequest<'_>,
         argv_storage: &'a mut [u8],
     ) -> Result<Execution<'a>, WorkerFailure> {
@@ -83,10 +83,13 @@ impl ExecutionMemory {
         };
         let mut environment = Environment::new(&mut strings[..layout.string_bytes], pointers);
         environment
-            .for_account(account, request, self.capacities, decode_scratch)
+            .prepare(account, request, self.capacities, decode_scratch)
             .map_err(|errno| WorkerFailure::new(WorkerStage::Environment, errno))?;
         let arguments = match request.process() {
-            GuestProcess::LoginShell => Arguments::login(account, argv_storage),
+            GuestProcess::LoginShell => account
+                .ok_or(EINVAL)
+                .and_then(|account| Arguments::account_shell(account, argv_storage)),
+            GuestProcess::ManagedLogin => Ok(Arguments::login()),
             GuestProcess::Command(command) => Arguments::command(command, argv_storage),
         }
         .map_err(|errno| WorkerFailure::new(WorkerStage::Exec, errno))?;
@@ -119,6 +122,13 @@ struct Arguments<'a> {
 }
 
 impl<'a> Arguments<'a> {
+    fn login() -> Self {
+        let program = crate::paths::LOGIN;
+        let mut values = [core::ptr::null(); MAX_COMMAND_ARGUMENTS + 2];
+        values[0] = program.as_ptr().cast();
+        Self { program, values }
+    }
+
     fn command(command: &CommandArgv<'_>, storage: &'a mut [u8]) -> Result<Self, i32> {
         let length = command
             .write_nul_terminated_into(storage)
@@ -138,7 +148,7 @@ impl<'a> Arguments<'a> {
         Ok(Self { program, values })
     }
 
-    fn login(account: &'a Account, storage: &'a mut [u8]) -> Result<Self, i32> {
+    fn account_shell(account: &'a Account, storage: &'a mut [u8]) -> Result<Self, i32> {
         let basename = account.shell.as_str().rsplit('/').next().ok_or(EINVAL)?;
         if basename.is_empty() || storage.len() < basename.len() + 2 {
             return Err(EINVAL);
@@ -181,17 +191,19 @@ impl<'a> Environment<'a> {
         }
     }
 
-    fn for_account(
+    fn prepare(
         &mut self,
-        account: &Account,
+        account: Option<&Account>,
         request: &PrepareRequest<'_>,
         capacities: &ProfileCapacities,
         decode_scratch: &mut [u8],
     ) -> Result<(), i32> {
-        self.push("HOME", account.home.as_str())?;
-        self.push("USER", account.username.as_str())?;
-        self.push("LOGNAME", account.username.as_str())?;
-        self.push("SHELL", account.shell.as_str())?;
+        if let Some(account) = account {
+            self.push("HOME", account.home.as_str())?;
+            self.push("USER", account.username.as_str())?;
+            self.push("LOGNAME", account.username.as_str())?;
+            self.push("SHELL", account.shell.as_str())?;
+        }
         self.push("PATH", crate::paths::EXEC_PATH)?;
         if request.execution() == lasper_guest_protocol::ExecutionKind::Terminal {
             self.push("TERM", "dumb")?;

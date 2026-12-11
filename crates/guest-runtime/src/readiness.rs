@@ -61,7 +61,7 @@ impl GuestWorkerReadiness {
     }
 
     pub fn offer(&self, limits: ControlLimits) -> lasper_guest_protocol::HelloOffer {
-        lasper_guest_protocol::HelloOffer::local(limits)
+        lasper_guest_protocol::HelloOffer::local(limits).with_extension_negotiation()
     }
 }
 

@@ -1,19 +1,35 @@
 //! Messages on the broker and guardian's SOCK_SEQPACKET channel.
 
 use lasper_guest_protocol::managed::{
-    ExecutionTimeout, Status, COMMAND_PREVIEW_BYTES, COMMAND_PREVIEW_HEADER_BYTES,
+    CommandPreview, ExecutionTimeout, Status, COMMAND_PREVIEW_BYTES, COMMAND_PREVIEW_HEADER_BYTES,
     EXECUTION_TIMEOUT_BYTES, STATUS_BYTES,
 };
 
 pub const GUARDIAN_START_BYTE: u8 = 1;
 pub(crate) const STOP: u8 = 2;
 pub(crate) const REGISTERED: u8 = 3;
-pub(crate) const COMMAND: u8 = 4;
+const COMMAND: u8 = 4;
 pub(crate) const STATUS: u8 = 5;
-
 pub(crate) const COMMAND_PACKET_BYTES: usize =
     1 + COMMAND_PREVIEW_HEADER_BYTES + COMMAND_PREVIEW_BYTES;
 pub(crate) const STATUS_PACKET_BYTES: usize = 1 + STATUS_BYTES + EXECUTION_TIMEOUT_BYTES;
+
+/// A detached command sends its preview before the first status report.
+pub(crate) fn encode_command(
+    command: &CommandPreview,
+    packet: &mut [u8; COMMAND_PACKET_BYTES],
+) -> Option<usize> {
+    let (tag, payload) = packet.split_first_mut()?;
+    *tag = COMMAND;
+    command.encode_into(payload).map(|length| length + 1)
+}
+
+pub(crate) fn decode_command(packet: &[u8]) -> Option<CommandPreview> {
+    let (&COMMAND, payload) = packet.split_first()? else {
+        return None;
+    };
+    CommandPreview::decode(payload)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ManagedStatus {

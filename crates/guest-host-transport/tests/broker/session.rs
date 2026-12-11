@@ -1,6 +1,7 @@
 use lasper_guest_host_transport::raw::{BrokerConnection, BrokerSession};
 use lasper_guest_host_transport::{
-    BrokerSessionError, SessionPhase, StartError, StartOptions, StartOutcome,
+    BrokerSessionError, CommandPreview, ExecutionDetails, ExecutionTimeout, SessionPhase,
+    StartError, StartOptions, StartOutcome,
 };
 use lasper_guest_protocol::{
     CommandArgv, ControlLimits, ExecutionKind, ExecutionStatus, ExitReason, ExitStatus,
@@ -34,7 +35,7 @@ async fn exercise(target: Arc<lasper_guest_host_transport::MachineTarget>, path:
             .unwrap()
     };
     assert_eq!(session.snapshot().phase(), SessionPhase::Prepared);
-    assert_eq!(session.observation().reply().guest_user(), "root");
+    assert_eq!(session.observation().reply().guest_user(), Some("root"));
     let output = drain_pipes(&mut session);
     session.recheck().await.unwrap();
     assert!(matches!(
@@ -349,16 +350,17 @@ async fn client_api(
         },
     )
     .unwrap();
+    let probe = client
+        .probe(Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    let range = lasper_guest_protocol::ProtocolRange::CURRENT;
+    let version = probe.hello.profile().version();
     assert_eq!(
-        client
-            .probe(Instant::now() + Duration::from_secs(2))
-            .await
-            .unwrap()
-            .hello
-            .profile()
-            .version(),
-        lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 }
+        (version.major, version.minor),
+        (range.major, range.max_minor)
     );
+    assert!(probe.hello.protocol().supports_extension_negotiation());
     let Prepared { mut session, io } = client
         .prepare(
             ProcessSpec {
@@ -418,13 +420,24 @@ async fn client_api(
     assert_eq!(first.report, second.report);
 }
 
+fn detached_details(details: ExecutionDetails) -> (CommandPreview, ExecutionTimeout) {
+    let ExecutionDetails::DetachedCommand {
+        command: Some(command),
+        execution_timeout,
+    } = details
+    else {
+        panic!("expected detached command details, got {details:?}");
+    };
+    (command, execution_timeout)
+}
+
 async fn detached_command(
     target: &Arc<lasper_guest_host_transport::MachineTarget>,
     path: &std::path::Path,
 ) {
     use lasper_guest_host_transport::{
-        ClientOptions, DetachedLaunchError, DetachedProcessSpec, ExecutionTimeout, GuestClient,
-        Launch, StopOutcome, Tree,
+        ClientOptions, DetachedLaunchError, DetachedProcessSpec, GuestClient, Launch, StopOutcome,
+        Tree,
     };
     use std::future::{poll_fn, Future};
     use std::task::Poll;
@@ -463,14 +476,16 @@ async fn detached_command(
         assert!(poll_fn(|context| Poll::Ready(start.as_mut().poll(context)))
             .await
             .is_pending());
-        while client
-            .inspect_execution(id, deadline)
-            .await
-            .unwrap()
-            .unwrap()
-            .execution_timeout
-            == ExecutionTimeout::NotStarted
-        {
+        loop {
+            let inspection = client
+                .inspect_execution(id, deadline)
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, timeout) = detached_details(inspection.details);
+            if timeout != ExecutionTimeout::NotStarted {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -483,14 +498,12 @@ async fn detached_command(
             .unwrap()
             .unwrap();
         let status = inspection.summary;
+        let (command, timeout) = detached_details(inspection.details);
         assert_eq!(
-            inspection.command.unwrap().arguments,
+            command.arguments,
             ["/bin/sh", "-c", "setsid /bin/sleep 60 & exit 7"]
         );
-        assert_eq!(
-            inspection.execution_timeout,
-            ExecutionTimeout::After(execution_timeout)
-        );
+        assert_eq!(timeout, ExecutionTimeout::After(execution_timeout));
         assert_eq!(status.tree, Tree::Active);
         if status.primary == Some(ExitStatus::Exited(7)) {
             assert_eq!(status.launch, Launch::Started);
@@ -523,11 +536,9 @@ async fn detached_command(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(held_inspection.command.unwrap().arguments, ["/bin/true"]);
-    assert_eq!(
-        held_inspection.execution_timeout,
-        ExecutionTimeout::NotStarted
-    );
+    let (command, timeout) = detached_details(held_inspection.details);
+    assert_eq!(command.arguments, ["/bin/true"]);
+    assert_eq!(timeout, ExecutionTimeout::NotStarted);
     let active = client.list_executions(deadline).await.unwrap();
     assert_eq!(active.len(), held.len() + 1);
     assert!(active.iter().any(|status| status.id == id));
@@ -541,8 +552,9 @@ async fn detached_command(
             .unwrap()
             .unwrap();
         let status = inspection.summary;
+        let (command, _) = detached_details(inspection.details);
         assert_eq!(
-            inspection.command.unwrap().arguments,
+            command.arguments,
             ["/bin/sh", "-c", "setsid /bin/sleep 60 & exit 7"]
         );
         assert_eq!(status.primary, Some(ExitStatus::Exited(7)));
@@ -612,8 +624,9 @@ async fn detached_command(
                     .unwrap()
                     .unwrap();
                 assert_eq!(inspection.summary, *status);
-                assert_eq!(inspection.command.unwrap().arguments, [program]);
-                assert_eq!(inspection.execution_timeout, ExecutionTimeout::Unbounded);
+                let (command, timeout) = detached_details(inspection.details);
+                assert_eq!(command.arguments, [program]);
+                assert_eq!(timeout, ExecutionTimeout::Unbounded);
                 let confirmed = client.wait_for_detached_launch(id, deadline).await;
                 if let Launch::Failed(expected) = expected_launch {
                     assert!(matches!(
@@ -708,8 +721,9 @@ async fn detached_command(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(inspection.command.unwrap().arguments, ["/bin/true"]);
-    assert_eq!(inspection.execution_timeout, ExecutionTimeout::NotStarted);
+    let (command, timeout) = detached_details(inspection.details);
+    assert_eq!(command.arguments, ["/bin/true"]);
+    assert_eq!(timeout, ExecutionTimeout::NotStarted);
     assert!(client
         .inspect_execution(id, deadline)
         .await

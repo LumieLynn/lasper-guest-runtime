@@ -73,14 +73,20 @@ fn prepare_request<'a>(
     environment: &'a BTreeMap<String, String>,
     size: Option<TerminalSize>,
 ) -> Result<PrepareRequest<'a>, RequestError> {
-    let environment = ProcessEnvironment::new(
+    let environment = process_environment(environment)?;
+    PrepareRequest::new(user, execution, process, environment, size)
+        .map_err(|error| RequestError::invalid("process", error))
+}
+
+pub(super) fn process_environment(
+    environment: &BTreeMap<String, String>,
+) -> Result<ProcessEnvironment<'_>, RequestError> {
+    ProcessEnvironment::new(
         environment
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str())),
     )
-    .map_err(|error| RequestError::invalid("environment", error))?;
-    PrepareRequest::new(user, execution, process, environment, size)
-        .map_err(|error| RequestError::invalid("process", error))
+    .map_err(|error| RequestError::invalid("environment", error))
 }
 
 #[cfg(test)]

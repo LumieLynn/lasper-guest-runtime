@@ -4,6 +4,7 @@
 
 mod dispatch;
 mod driver;
+mod extension;
 mod input;
 mod managed;
 mod prepare;
@@ -26,13 +27,22 @@ fn run_with_worker(
     entry: fn(WorkerBootstrap<'_>) -> !,
 ) -> Result<(), GuardianError> {
     let mut wire = lasper_guest_protocol::WireSessionState::after_hello(context.hello_request_id());
-    let storage = prepare::receive(context, &mut wire)?;
+    let Some(storage) = prepare::receive(context, &mut wire)? else {
+        return Ok(());
+    };
     let request_id = storage.header().request_id();
     let request = storage
         .request_with(context.negotiated_protocol())
         .map_err(|error| {
             prepare::reject(context, request_id, GuardianError::PrepareStorage(error))
         })?;
+    if !wire.allows_prepare(request.request()) {
+        return Err(prepare::reject(
+            context,
+            request_id,
+            GuardianError::InvalidStatus,
+        ));
+    }
     let accepted_at = linux::monotonic_ms()
         .context("read accepted Prepare clock")
         .map_err(|error| prepare::reject(context, request_id, error))?;
@@ -44,6 +54,10 @@ fn run_with_worker(
 #[cfg(test)]
 #[path = "../../../tests/support/forked_guardian.rs"]
 mod test_fixture;
+
+#[cfg(test)]
+#[path = "../../../tests/control/extensions.rs"]
+mod extension_tests;
 
 #[cfg(test)]
 #[path = "../../../tests/control/preparation.rs"]

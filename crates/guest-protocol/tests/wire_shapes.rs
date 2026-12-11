@@ -14,6 +14,7 @@ fn failed_launch_status_requires_a_positive_errno() {
 
     let status = Status {
         preparation: PreparationId::new([1; 16]),
+        kind: managed::ManagedKind::DetachedCommand,
         launch: Launch::Failed(2),
         primary: None,
         tree: Tree::Active,
@@ -51,6 +52,7 @@ fn managed_status_preserves_every_exit_reason() {
     ] {
         let status = Status {
             preparation: PreparationId::new([2; 16]),
+            kind: managed::ManagedKind::DetachedCommand,
             launch: Launch::Started,
             primary: None,
             tree: Tree::Complete,
@@ -61,6 +63,7 @@ fn managed_status_preserves_every_exit_reason() {
 
     let status = Status {
         preparation: PreparationId::new([3; 16]),
+        kind: managed::ManagedKind::LoginSession,
         launch: Launch::Preparing,
         primary: None,
         tree: Tree::Active,
@@ -71,11 +74,13 @@ fn managed_status_preserves_every_exit_reason() {
     bytes[24] = 16;
     assert_eq!(Status::decode(bytes), None);
 
-    for reserved in [25, 26] {
-        let mut bytes = status.encode();
-        bytes[reserved] = 1;
-        assert_eq!(Status::decode(bytes), None);
-    }
+    assert_eq!(Status::decode(status.encode()), Some(status));
+    let mut bytes = status.encode();
+    bytes[25] = 2;
+    assert_eq!(Status::decode(bytes), None);
+    let mut bytes = status.encode();
+    bytes[26] = 1;
+    assert_eq!(Status::decode(bytes), None);
 }
 
 #[test]

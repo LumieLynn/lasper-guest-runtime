@@ -1,8 +1,8 @@
 extern crate std;
 
+use crate::linux::{self, Descriptor};
 use crate::session::{GuardianBootstrap, GuardianContext, GUARDIAN_START_BYTE};
 use lasper_guest_protocol::BrokerId;
-use std::io::{PipeWriter, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -23,7 +23,8 @@ pub fn protocol() -> lasper_guest_protocol::NegotiatedProtocol {
 
 pub struct ForkedGuardian {
     pub control: UnixStream,
-    broker: PipeWriter,
+    pub protocol: lasper_guest_protocol::NegotiatedProtocol,
+    pub broker: Descriptor,
     pid: i32,
     reaped: bool,
 }
@@ -33,13 +34,25 @@ impl ForkedGuardian {
         Self::spawn_with_limits(entry, lasper_guest_protocol::ControlLimits::CURRENT)
     }
 
+    pub fn spawn_booted(entry: fn(GuardianContext) -> i32) -> Self {
+        Self::spawn_with_policy(entry, lasper_guest_protocol::ControlLimits::CURRENT, true)
+    }
+
     pub fn spawn_with_limits(
         entry: fn(GuardianContext) -> i32,
         limits: lasper_guest_protocol::ControlLimits,
     ) -> Self {
+        Self::spawn_with_policy(entry, limits, false)
+    }
+
+    fn spawn_with_policy(
+        entry: fn(GuardianContext) -> i32,
+        limits: lasper_guest_protocol::ControlLimits,
+        booted: bool,
+    ) -> Self {
         let (control, child_control) = UnixStream::pair().unwrap();
-        let (child_broker, broker) = std::io::pipe().unwrap();
-        let accepted_at = crate::linux::monotonic_ms().unwrap();
+        let (child_broker, broker) = linux::seqpacket_pair().unwrap();
+        let accepted_at = linux::monotonic_ms().unwrap();
         // The child never returns to the multithreaded test harness. Its entry
         // uses only fork-safe runtime code and never drops inherited Rust owners.
         let pid = unsafe { libc::fork() };
@@ -50,24 +63,26 @@ impl ForkedGuardian {
             unsafe {
                 GuardianBootstrap::run(
                     child_control.as_raw_fd(),
-                    child_broker.as_raw_fd(),
+                    child_broker.raw(),
                     BrokerId::new([1; 16]),
                     accepted_at,
+                    booted,
                     entry,
                 )
             }
         }
         drop(child_control);
         drop(child_broker);
-        let mut guardian = Self {
+        let mut control = control;
+        broker.write_all(&[GUARDIAN_START_BYTE]).unwrap();
+        let protocol = hello::exchange_with_limits(&mut control, limits);
+        Self {
             control,
+            protocol,
             broker,
             pid,
             reaped: false,
-        };
-        guardian.broker.write_all(&[GUARDIAN_START_BYTE]).unwrap();
-        hello::exchange_with_limits(&mut guardian.control, limits);
-        guardian
+        }
     }
 
     pub fn wait(&mut self) {

@@ -3,8 +3,8 @@
 use lasper_guest_protocol::{
     endpoint::MANAGEMENT_SOCKET_NAME_STR,
     managed::{
-        self, decode_response_header, Inspection, Request, Status, RESPONSE_HEADER_BYTES,
-        STATUS_BYTES,
+        self, decode_response_header, Inspection, InspectionDetails, Request, Status,
+        RESPONSE_HEADER_BYTES, STATUS_BYTES,
     },
     BrokerId,
 };
@@ -15,8 +15,8 @@ use tokio::time::{timeout_at, Instant};
 
 use super::{connect_endpoint, peer};
 use crate::{
-    CommandPreview, ExecutionId, ExecutionInspection, ExecutionSummary, ExecutionTimeout,
-    MachineTarget, StopOutcome, StopResult, Tree,
+    CommandPreview, ExecutionDetails, ExecutionId, ExecutionInspection, ExecutionSummary,
+    ExecutionTimeout, MachineTarget, StopOutcome, StopResult, Tree,
 };
 
 pub(crate) async fn exchange<T>(
@@ -110,33 +110,43 @@ pub(crate) async fn read_inspection(
         return Ok(None);
     };
     let mut body = [0; managed::INSPECTION_MAX_BYTES];
+    stream.read_exact(&mut body[..STATUS_BYTES]).await?;
+    let status = Status::decode(body[..STATUS_BYTES].try_into().unwrap())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let prefix_length = Inspection::prefix_len(status.kind);
     stream
-        .read_exact(&mut body[..managed::INSPECTION_PREFIX_BYTES])
+        .read_exact(&mut body[STATUS_BYTES..prefix_length])
         .await?;
-    let body_length =
-        Inspection::encoded_len_from_prefix(&body[..managed::INSPECTION_PREFIX_BYTES])
-            .ok_or(io::ErrorKind::InvalidData)?;
+    let body_length = Inspection::encoded_len_from_prefix(&body[..prefix_length])
+        .ok_or(io::ErrorKind::InvalidData)?;
     stream
-        .read_exact(&mut body[managed::INSPECTION_PREFIX_BYTES..body_length])
+        .read_exact(&mut body[prefix_length..body_length])
         .await?;
     let inspection = Inspection::decode(&body[..body_length]).ok_or(io::ErrorKind::InvalidData)?;
     if inspection.status.preparation != id.preparation {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let summary = summary(broker, inspection.status);
-    let command = command_preview(inspection.command)?;
-    let execution_timeout = match inspection.execution_timeout {
-        managed::ExecutionTimeout::NotStarted => ExecutionTimeout::NotStarted,
-        managed::ExecutionTimeout::Unbounded => ExecutionTimeout::Unbounded,
-        managed::ExecutionTimeout::AfterMillis(milliseconds) => {
-            ExecutionTimeout::After(Duration::from_millis(milliseconds))
+    let details = match inspection.details {
+        InspectionDetails::DetachedCommand {
+            command,
+            execution_timeout,
+        } => {
+            let execution_timeout = match execution_timeout {
+                managed::ExecutionTimeout::NotStarted => ExecutionTimeout::NotStarted,
+                managed::ExecutionTimeout::Unbounded => ExecutionTimeout::Unbounded,
+                managed::ExecutionTimeout::AfterMillis(milliseconds) => {
+                    ExecutionTimeout::After(Duration::from_millis(milliseconds))
+                }
+            };
+            ExecutionDetails::DetachedCommand {
+                command: command_preview(command)?,
+                execution_timeout,
+            }
         }
+        InspectionDetails::LoginSession => ExecutionDetails::LoginSession,
     };
-    Ok(Some(ExecutionInspection {
-        summary,
-        command,
-        execution_timeout,
-    }))
+    Ok(Some(ExecutionInspection { summary, details }))
 }
 
 fn summary(broker: BrokerId, status: Status) -> ExecutionSummary {
@@ -146,6 +156,7 @@ fn summary(broker: BrokerId, status: Status) -> ExecutionSummary {
             preparation: status.preparation,
         },
         launch: status.launch,
+        kind: status.kind,
         tree: status.tree,
         primary: status.primary,
         reason: status.reason,
@@ -167,6 +178,7 @@ pub(crate) async fn read_stop(
     };
     Ok(Some(StopResult {
         id: summary.id,
+        kind: summary.kind,
         launch: summary.launch,
         primary: summary.primary,
         reason: summary.reason,

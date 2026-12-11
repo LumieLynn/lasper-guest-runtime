@@ -2,8 +2,14 @@
 #[path = "../support/accounts.rs"]
 mod accounts;
 #[allow(dead_code)]
+#[path = "../broker/client.rs"]
+mod client;
+#[allow(dead_code)]
 #[path = "../broker/fixture.rs"]
 mod fixture;
+mod login;
+#[path = "../support/control.rs"]
+mod wire;
 
 use std::{
     fs,
@@ -97,6 +103,8 @@ fn driver(binary: &str, case: &str, privileged: bool) -> ! {
             assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
             std::process::exit(libc::WEXITSTATUS(status));
         }
+        // The fixture needs PID paths only. PID-only procfs also works when
+        // the outer mount namespace masks global /proc entries.
         assert_eq!(
             unsafe {
                 libc::mount(
@@ -104,7 +112,7 @@ fn driver(binary: &str, case: &str, privileged: bool) -> ! {
                     c"/proc".as_ptr(),
                     c"proc".as_ptr(),
                     0,
-                    std::ptr::null(),
+                    c"subset=pid".as_ptr().cast(),
                 )
             },
             0,
@@ -155,6 +163,7 @@ fn driver(binary: &str, case: &str, privileged: bool) -> ! {
             fs::create_dir_all("/lib/systemd").unwrap();
             fs::create_dir_all("/sbin").unwrap();
             fs::hard_link("/bin/guest-exec", "/lib/systemd/systemd").unwrap();
+            login::install();
             // Use the fixture shell as an init interpreter. --help must reach
             // this script rather than be consumed by the runtime CLI parser.
             fs::write(
@@ -283,9 +292,14 @@ fn scenario(binary: &str, case: &str, privileged: bool) {
             assert_eq!(line, "INIT:1:/sbin/init:--help\n");
         }
         if case == "payload" {
+            login::explicit_wrapper_disables_login(&root);
             let mut inherited = String::new();
             inherited_reader.read_to_string(&mut inherited).unwrap();
             assert_eq!(inherited, "FD:0000000000000200");
+        }
+        if case == "init" {
+            login::managed_lifecycle(&root);
+            login::detached_terminal(&root);
         }
         child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
     }

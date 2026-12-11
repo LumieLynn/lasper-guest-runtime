@@ -184,7 +184,7 @@ fn interrupted_prepare(name: &str) {
         .unwrap();
     guardian.hello();
     let header = ControlFrameHeader::new_with_version(
-        lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
+        protocol().profile().version(),
         MessageKind::PrepareRequest,
         2,
         1024,
@@ -210,7 +210,7 @@ fn malformed_request() {
     let payload =
         br#"{"user":"bad/name","execution":"piped","environment":[],"process":{"command":["/bin/true"]}}"#;
     let header = ControlFrameHeader::new_with_version(
-        lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
+        protocol().profile().version(),
         MessageKind::PrepareRequest,
         2,
         payload.len() as u32,

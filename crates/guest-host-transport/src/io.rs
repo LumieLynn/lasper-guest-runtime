@@ -39,6 +39,10 @@ impl SessionIo {
 /// The caller must wait for Start acceptance before writing and stop on Closing.
 /// This descriptor does not track session phase; early input stays in the PTY
 /// buffer and can be consumed by the program after exec.
+///
+/// A managed login shares the master's file status flags with the guardian.
+/// Drop the host master when detaching and leave `O_NONBLOCK` enabled on any
+/// duplicate retained past disconnect so the guardian can keep draining output.
 #[derive(Debug)]
 pub struct PtyMaster(Fd);
 #[derive(Debug)]
@@ -49,6 +53,10 @@ impl PtyMaster {
     /// enables nonblocking I/O on its open file description.
     pub fn from_owned_fd(fd: OwnedFd) -> io::Result<Self> {
         Fd::new(fd, ReadEio::PtyEof).map(Self)
+    }
+
+    pub(crate) fn for_login(fd: OwnedFd) -> io::Result<Self> {
+        Fd::new(fd, ReadEio::Error).map(Self)
     }
 
     /// Borrows the read and write directions while leaving `resize` available.
@@ -71,6 +79,7 @@ impl PtyMaster {
         }
         Ok(())
     }
+    /// Transfers the master with its nonblocking flag unchanged.
     pub fn into_owned_fd(self) -> OwnedFd {
         self.0.io.into_inner()
     }

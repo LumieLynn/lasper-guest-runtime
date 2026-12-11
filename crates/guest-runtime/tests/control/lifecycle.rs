@@ -219,7 +219,7 @@ fn partial_input_during_cleanup(privileged: bool) {
         &["/bin/true"],
     );
     let header = ControlFrameHeader::new_with_version(
-        lasper_guest_protocol::ProtocolVersion { major: 1, minor: 0 },
+        super::client::protocol().profile().version(),
         MessageKind::Recheck,
         11,
         100,

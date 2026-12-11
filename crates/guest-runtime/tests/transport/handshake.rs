@@ -1,6 +1,5 @@
 use lasper_guest_protocol::{
-    ControlLimitError, ControlLimits, ControlSessionError, MessageKind, ProtocolVersion,
-    CONTROL_FRAME_HEADER_BYTES,
+    ControlLimitError, ControlLimits, ControlSessionError, MessageKind, CONTROL_FRAME_HEADER_BYTES,
 };
 use lasper_guest_runtime::transport::TransportError;
 use std::io::{Read, Write};
@@ -83,16 +82,16 @@ fn minor_mismatch_is_rejected_before_payload_in_hello_and_established_sessions()
         } else {
             MessageKind::HelloRequest
         };
-        let mut bytes = header(kind, 8, 0).encode();
-        bytes[14..16]
-            .copy_from_slice(&((ProtocolVersion { major: 1, minor: 0 }).minor + 1).to_le_bytes());
+        let frame = header(kind, 8, 0);
+        let version = frame.protocol_version();
+        let mut bytes = frame.encode();
+        bytes[14..16].copy_from_slice(&(version.minor + 1).to_le_bytes());
         peer.write_all(&bytes).unwrap();
         let mut reader = guest.begin_receive().unwrap();
         assert!(matches!(
             reader.advance(),
             Err(TransportError::Session(ControlSessionError::ProtocolVersion(error)))
-                if error.actual.major == (ProtocolVersion { major: 1, minor: 0 }).major
-                    && error.actual.minor == (ProtocolVersion { major: 1, minor: 0 }).minor + 1
+                if error.actual.major == version.major && error.actual.minor == version.minor + 1
         ));
         drop(reader);
         assert!(!guest.can_continue());

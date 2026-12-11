@@ -1,13 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+use super::codec::{invalid_schema, unexpected_schema, FieldPresence};
 use super::control::PreparationControl;
 use super::frame::{
-    encode_frame, validate_session_frame, validate_token, SessionFrameError, SessionPayloadError,
+    check_reply, codec_error, encode_frame, validate_token, SessionFrameError, SessionPayloadError,
 };
 use crate::json::{decode_json_payload, encode_json_payload};
 use crate::{
-    BrokerId, ControlFrameHeader, MessageKind, PayloadCodecError, PreparationId,
-    PrepareRequestFrame, TerminalSize,
+    BrokerId, ControlFrameHeader, Direction, FeatureSet, MessageKind, MessageSchema,
+    NegotiatedProtocol, PayloadCodecError, PreparationId, PrepareRequestFrame, ProtocolProfile,
+    SchemaId, TerminalSize,
 };
 
 /// Build ceiling for explicit execution budgets. The selected profile supplies
@@ -84,11 +86,7 @@ impl StartRequest {
     /// Checks an explicit timeout against the build ceiling before a session
     /// exists. A negotiated profile may impose a lower limit.
     pub fn validate_execution_timeout_ms(timeout: u64) -> Result<(), SessionPayloadError> {
-        if (1..=MAX_EXECUTION_TIMEOUT_MS).contains(&timeout) {
-            Ok(())
-        } else {
-            Err(SessionPayloadError::InvalidExecutionTimeout)
-        }
+        validate_timeout(timeout, MAX_EXECUTION_TIMEOUT_MS)
     }
 
     /// Checks whether Start can set terminal dimensions for this execution kind.
@@ -103,13 +101,9 @@ impl StartRequest {
         }
     }
 
-    pub(crate) fn encode_payload(&self, output: &mut [u8]) -> Result<usize, PayloadCodecError> {
-        encode_json_payload(self, output)
-    }
-
     /// Decodes a Start and checks its token and I/O options against the Prepare
     /// request that created the worker.
-    pub(crate) fn decode_for(
+    fn decode_for(
         request: &PrepareRequestFrame<'_>,
         preparation_id: PreparationId,
         bytes: &[u8],
@@ -133,10 +127,15 @@ impl StartRequest {
     }
 
     fn validate_for(&self, request: &PrepareRequestFrame<'_>) -> Result<(), SessionPayloadError> {
-        if let Some(timeout) = self.execution_timeout_ms {
-            Self::validate_execution_timeout_ms(timeout)?;
-        }
+        self.validate_timeout_within(MAX_EXECUTION_TIMEOUT_MS)?;
         Self::validate_terminal_size(request.request().execution(), self.terminal_size)
+    }
+
+    fn validate_timeout_within(&self, maximum: u64) -> Result<(), SessionPayloadError> {
+        match self.execution_timeout_ms {
+            Some(timeout) => validate_timeout(timeout, maximum),
+            None => Ok(()),
+        }
     }
 }
 
@@ -166,39 +165,6 @@ impl StartFrame {
     pub fn into_request(self) -> StartRequest {
         self.request
     }
-
-    pub(crate) fn encode_parts_with_version(
-        &self,
-        version: crate::ProtocolVersion,
-        payload: &mut [u8],
-    ) -> Result<(ControlFrameHeader, usize), SessionFrameError> {
-        encode_frame(
-            version,
-            MessageKind::Start,
-            self.request_id,
-            &self.request,
-            payload,
-        )
-    }
-
-    pub(crate) fn decode_for(
-        expected_request_id: u64,
-        request: &PrepareRequestFrame<'_>,
-        preparation_id: PreparationId,
-        header: ControlFrameHeader,
-        payload: &[u8],
-        received_descriptors: usize,
-    ) -> Result<Self, SessionFrameError> {
-        validate_session_frame(expected_request_id, header, payload, received_descriptors)?;
-        if header.kind() != MessageKind::Start {
-            return Err(SessionFrameError::UnexpectedMessageKind {
-                actual: header.kind(),
-            });
-        }
-        let request = StartRequest::decode_for(request, preparation_id, payload)
-            .map_err(SessionFrameError::Payload)?;
-        Ok(Self::new(header.request_id(), request))
-    }
 }
 
 /// Acknowledges the guardian's acceptance of Start. The exec result is reported
@@ -225,7 +191,7 @@ impl StartAcceptedFrame {
         self.control
     }
 
-    pub(crate) fn encode_parts_with_version(
+    fn encode_parts_with_version(
         &self,
         version: crate::ProtocolVersion,
         payload: &mut [u8],
@@ -239,7 +205,7 @@ impl StartAcceptedFrame {
         )
     }
 
-    pub(crate) fn decode_for(
+    fn decode_for(
         expected_request_id: u64,
         request: &PrepareRequestFrame<'_>,
         preparation_id: PreparationId,
@@ -247,14 +213,252 @@ impl StartAcceptedFrame {
         payload: &[u8],
         received_descriptors: usize,
     ) -> Result<Self, SessionFrameError> {
-        validate_session_frame(expected_request_id, header, payload, received_descriptors)?;
-        if header.kind() != MessageKind::Start {
-            return Err(SessionFrameError::UnexpectedMessageKind {
-                actual: header.kind(),
-            });
-        }
+        check_reply(
+            expected_request_id,
+            MessageKind::Start,
+            header,
+            payload,
+            received_descriptors,
+        )?;
         let control = PreparationControl::decode_for(request, preparation_id, payload)
             .map_err(SessionFrameError::Payload)?;
         Ok(Self::new(header.request_id(), control))
+    }
+}
+
+impl FieldPresence for StartRequest {
+    fn field_present(&self, path: &str) -> Option<bool> {
+        match path {
+            "broker_id" | "preparation_id" => Some(true),
+            "terminal_size" => Some(self.terminal_size.is_some()),
+            "execution_timeout_ms" => Some(self.execution_timeout_ms.is_some()),
+            _ => None,
+        }
+    }
+}
+
+impl FieldPresence for StartAcceptedFrame {
+    fn field_present(&self, path: &str) -> Option<bool> {
+        match path {
+            "broker_id" | "preparation_id" => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl NegotiatedProtocol {
+    pub fn validate_start(&self, start: &StartRequest) -> Result<(), SessionPayloadError> {
+        let schema = self
+            .profile()
+            .start_schema()
+            .ok_or(SessionPayloadError::InvalidResponse)?;
+        self.validate_start_fields(schema, start)
+    }
+
+    fn validate_start_fields(
+        &self,
+        schema: &MessageSchema,
+        start: &StartRequest,
+    ) -> Result<(), SessionPayloadError> {
+        self.validate_schema_fields(schema, start)?;
+        start.validate_timeout_within(self.profile().capacities().max_execution_timeout_ms)
+    }
+
+    pub fn encode_start_payload(
+        &self,
+        start: &StartRequest,
+        output: &mut [u8],
+    ) -> Result<usize, PayloadCodecError> {
+        let schema = self
+            .start_schema_for(start)
+            .map_err(|_| PayloadCodecError::InvalidRequest)?;
+        let length = schema.encode(start, output)?;
+        self.validate_payload_size(length)?;
+        Ok(length)
+    }
+
+    pub fn decode_start(
+        &self,
+        request: &PrepareRequestFrame<'_>,
+        preparation: PreparationId,
+        payload: &[u8],
+    ) -> Result<StartRequest, SessionPayloadError> {
+        self.validate_payload_size(payload.len())
+            .map_err(SessionPayloadError::Payload)?;
+        let schema = self
+            .profile()
+            .start_schema()
+            .ok_or(SessionPayloadError::InvalidResponse)?;
+        let codec =
+            StartSchema::from_id(schema.codec).ok_or(SessionPayloadError::InvalidResponse)?;
+        self.decode_start_request(schema, codec, request, preparation, payload)
+    }
+
+    pub fn encode_start_frame(
+        &self,
+        frame: &StartFrame,
+        output: &mut [u8],
+    ) -> Result<(ControlFrameHeader, usize), SessionFrameError> {
+        let schema = self
+            .start_schema_for(frame.request())
+            .map_err(SessionFrameError::Payload)?;
+        let length = schema
+            .encode(frame.request(), output)
+            .map_err(codec_error)?;
+        let header = ControlFrameHeader::new_with_version(
+            self.profile().version(),
+            MessageKind::Start,
+            frame.request_id(),
+            length as u32,
+            0,
+        )
+        .map_err(SessionFrameError::Header)?;
+        self.validate_header(header)?;
+        Ok((header, length))
+    }
+
+    pub fn decode_start_frame(
+        &self,
+        request_id: u64,
+        request: &PrepareRequestFrame<'_>,
+        preparation: PreparationId,
+        header: ControlFrameHeader,
+        payload: &[u8],
+        descriptors: usize,
+    ) -> Result<StartFrame, SessionFrameError> {
+        let schema = self.validate_session_header(header, Direction::HostToGuest)?;
+        let codec =
+            StartSchema::from_id(schema.codec).ok_or_else(|| unexpected_schema(header.kind()))?;
+        check_reply(request_id, MessageKind::Start, header, payload, descriptors)?;
+        let start = self
+            .decode_start_request(schema, codec, request, preparation, payload)
+            .map_err(SessionFrameError::Payload)?;
+        Ok(StartFrame::new(header.request_id(), start))
+    }
+
+    fn start_schema_for(&self, start: &StartRequest) -> Result<StartSchema, SessionPayloadError> {
+        let schema = self
+            .profile()
+            .start_schema()
+            .ok_or(SessionPayloadError::InvalidResponse)?;
+        self.validate_start_fields(schema, start)?;
+        StartSchema::from_id(schema.codec).ok_or(SessionPayloadError::InvalidResponse)
+    }
+
+    fn decode_start_request(
+        &self,
+        schema: &MessageSchema,
+        codec: StartSchema,
+        request: &PrepareRequestFrame<'_>,
+        preparation: PreparationId,
+        payload: &[u8],
+    ) -> Result<StartRequest, SessionPayloadError> {
+        let start = codec.decode(request, preparation, payload)?;
+        start.validate_timeout_within(self.profile().capacities().max_execution_timeout_ms)?;
+        self.validate_schema_fields(schema, &start)?;
+        Ok(start)
+    }
+
+    pub fn encode_start_accepted(
+        &self,
+        frame: &StartAcceptedFrame,
+        output: &mut [u8],
+    ) -> Result<(ControlFrameHeader, usize), SessionFrameError> {
+        self.encode_session(
+            MessageKind::Start,
+            Direction::GuestToHost,
+            frame,
+            |schema| match schema {
+                SchemaId::StartAcceptedV1 => {
+                    frame.encode_parts_with_version(self.profile().version(), output)
+                }
+                _ => Err(invalid_schema()),
+            },
+        )
+    }
+
+    pub fn decode_start_accepted(
+        &self,
+        request_id: u64,
+        request: &PrepareRequestFrame<'_>,
+        preparation: PreparationId,
+        header: ControlFrameHeader,
+        payload: &[u8],
+        descriptors: usize,
+    ) -> Result<StartAcceptedFrame, SessionFrameError> {
+        self.decode_session(header, Direction::GuestToHost, |schema| match schema {
+            SchemaId::StartAcceptedV1 => StartAcceptedFrame::decode_for(
+                request_id,
+                request,
+                preparation,
+                header,
+                payload,
+                descriptors,
+            ),
+            _ => Err(unexpected_schema(header.kind())),
+        })
+    }
+}
+
+impl ProtocolProfile {
+    fn start_schema(&self) -> Option<&'static MessageSchema> {
+        self.schema(MessageKind::Start, Direction::HostToGuest)
+    }
+
+    pub fn start_required_features(
+        &self,
+        start: &StartRequest,
+    ) -> Result<FeatureSet, SessionPayloadError> {
+        self.start_schema()
+            .ok_or(SessionPayloadError::InvalidResponse)?
+            .required_features_for(start)
+    }
+}
+
+enum StartSchema {
+    V1,
+    #[cfg(test)]
+    Fixture,
+}
+
+impl StartSchema {
+    fn from_id(id: SchemaId) -> Option<Self> {
+        match id {
+            SchemaId::StartV1 => Some(Self::V1),
+            #[cfg(test)]
+            SchemaId::TestStart => Some(Self::Fixture),
+            _ => None,
+        }
+    }
+
+    fn encode(self, start: &StartRequest, output: &mut [u8]) -> Result<usize, PayloadCodecError> {
+        match self {
+            Self::V1 => encode_json_payload(start, output),
+            #[cfg(test)]
+            Self::Fixture => crate::profile::schema_fixture::encode_start_payload(start, output),
+        }
+    }
+
+    fn decode(
+        self,
+        request: &PrepareRequestFrame<'_>,
+        preparation: PreparationId,
+        payload: &[u8],
+    ) -> Result<StartRequest, SessionPayloadError> {
+        match self {
+            Self::V1 => StartRequest::decode_for(request, preparation, payload),
+            #[cfg(test)]
+            Self::Fixture => {
+                crate::profile::schema_fixture::decode_start_payload(request, preparation, payload)
+            }
+        }
+    }
+}
+
+fn validate_timeout(timeout: u64, maximum: u64) -> Result<(), SessionPayloadError> {
+    if (1..=maximum).contains(&timeout) {
+        Ok(())
+    } else {
+        Err(SessionPayloadError::InvalidExecutionTimeout)
     }
 }

@@ -14,6 +14,13 @@ pub struct EnvironmentEntry<'a> {
     value: CommandArgument<'a>,
 }
 impl<'a> EnvironmentEntry<'a> {
+    pub(super) fn is_terminal_setting(&self) -> bool {
+        let mut name = [0; 9];
+        self.name
+            .write_decoded(&mut name)
+            .is_ok_and(|length| matches!(&name[..length], b"TERM" | b"COLORTERM" | b"NO_COLOR"))
+    }
+
     pub fn new(name: &'a str, value: &'a str) -> Result<Self, PayloadCodecError> {
         let entry = Self {
             name: CommandArgument::Plain(name),

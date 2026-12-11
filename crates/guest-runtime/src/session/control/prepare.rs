@@ -22,20 +22,34 @@ use crate::transport::TransportError;
 pub(super) fn receive(
     context: &GuardianContext,
     wire: &mut lasper_guest_protocol::WireSessionState,
-) -> Result<PrepareStorage, GuardianError> {
+) -> Result<Option<PrepareStorage>, GuardianError> {
     let deadline = context
         .hello_completed_at_ms()
         .checked_add(crate::policy::prepare_receive_timeout_ms())
         .ok_or(GuardianError::PrepareExpired)?;
     let connection = context.connection();
     let mut reader = connection.begin_receive().map_err(GuardianError::Control)?;
-    let header = drive(
+    let mut header = drive(
         context,
         deadline,
         GuardianError::PrepareExpired,
         POLLIN,
         || reader.advance(),
     )?;
+    if header.kind() == MessageKind::SelectExtension {
+        super::extension::exchange(context, wire, reader, header, deadline)?;
+        if wire.extension().is_none() {
+            return Ok(None);
+        }
+        reader = connection.begin_receive().map_err(GuardianError::Control)?;
+        header = drive(
+            context,
+            deadline,
+            GuardianError::PrepareExpired,
+            POLLIN,
+            || reader.advance(),
+        )?;
+    }
     if header.kind() != MessageKind::PrepareRequest || header.descriptor_count() != 0 {
         return Err(GuardianError::InvalidStatus);
     }
@@ -67,13 +81,15 @@ pub(super) fn receive(
     let frame = reader.finish().map_err(GuardianError::Control)?;
     wire.request(header.request_id(), GuestOperation::Prepare)
         .map_err(|_| reject(context, header.request_id(), GuardianError::InvalidStatus))?;
-    PrepareStorage::from_received(frame).map_err(|error| {
-        reject(
-            context,
-            header.request_id(),
-            GuardianError::PrepareStorage(error),
-        )
-    })
+    PrepareStorage::from_received(frame)
+        .map(Some)
+        .map_err(|error| {
+            reject(
+                context,
+                header.request_id(),
+                GuardianError::PrepareStorage(error),
+            )
+        })
 }
 
 pub(super) fn assign<'request, 'context>(
@@ -111,7 +127,7 @@ fn check(
     Ok(now)
 }
 
-fn drive<T>(
+pub(super) fn drive<T>(
     context: &GuardianContext,
     deadline: u64,
     expired: GuardianError,

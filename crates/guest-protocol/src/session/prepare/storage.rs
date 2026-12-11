@@ -60,7 +60,7 @@ impl<'a> PrepareDecodeStorage<'a> {
                     request_id: 0,
                     broker_id: crate::BrokerId::new([0; 16]),
                     request: PrepareRequest {
-                        user: String::new(),
+                        user: None,
                         execution: ExecutionKind::Piped,
                         process: GuestProcess::Command(CommandArgv::empty()),
                         environment: ProcessEnvironment::empty(),
@@ -172,5 +172,5 @@ const _: () = {
 };
 
 #[cfg(test)]
-#[path = "../../tests/prepare/storage.rs"]
+#[path = "../../../tests/prepare/storage.rs"]
 mod tests;

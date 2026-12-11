@@ -243,7 +243,7 @@ fn bounded_start_scenario(context: &mut GuardianContext) {
         let reply = profile
             .decode_identity_reply(&packet[..length], challenge, request.request())
             .unwrap();
-        assert_eq!(reply.guest_user(), "alice");
+        assert_eq!(reply.guest_user(), Some("alice"));
         assert_eq!(
             (reply.guest_uid(), reply.guest_gid()),
             (fixture::get().uid, fixture::get().gid)

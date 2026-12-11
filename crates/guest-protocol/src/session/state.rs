@@ -1,4 +1,5 @@
 use super::GuestOperation;
+use crate::{extension::NegotiatedExtension, CleanupStatus};
 
 /// Progress of the wire exchange after Hello, shared by both peers. Names such
 /// as ReadyReceived describe the host's view, not the worker's execution state.
@@ -49,13 +50,14 @@ struct Request {
 pub struct WireSessionState {
     phase: WireSessionPhase,
     last_request_id: u64,
+    extension: Option<NegotiatedExtension>,
     prepare_id: Option<u64>,
     pending: Option<Request>,
     cleanup: Option<Request>,
     // A rejected cleanup must restore the phase, including any intervening reply.
     cleanup_origin: Option<WireSessionPhase>,
     queued: Option<Request>,
-    final_exit: bool,
+    exit_cleanup: Option<CleanupStatus>,
 }
 
 impl WireSessionState {
@@ -65,17 +67,62 @@ impl WireSessionState {
         Self {
             phase: WireSessionPhase::Established,
             last_request_id: hello_request_id,
+            extension: None,
             prepare_id: None,
             pending: None,
             cleanup: None,
             cleanup_origin: None,
             queued: None,
-            final_exit: false,
+            exit_cleanup: None,
         }
     }
 
     pub const fn phase(&self) -> WireSessionPhase {
         self.phase
+    }
+
+    pub const fn last_request_id(&self) -> u64 {
+        self.last_request_id
+    }
+
+    pub const fn extension(&self) -> Option<NegotiatedExtension> {
+        self.extension
+    }
+
+    /// Check the selected extension and its capabilities before sending Prepare
+    /// or allocating a worker for a received request.
+    pub fn allows_prepare(&self, request: &crate::PrepareRequest<'_>) -> bool {
+        match self.extension {
+            Some(extension) => extension.allows_prepare(request),
+            None => request.required_extension().is_none(),
+        }
+    }
+
+    pub fn next_extension_request_id(&self) -> Result<u64, WireSessionError> {
+        if self.phase != WireSessionPhase::Established
+            || self.extension.is_some()
+            || self.queued.is_some()
+        {
+            return Err(WireSessionError::InvalidState { phase: self.phase });
+        }
+        self.last_request_id
+            .checked_add(1)
+            .filter(|&id| id != u64::MAX)
+            .ok_or(WireSessionError::InvalidRequestId)
+    }
+
+    /// Commits the result after the selection reply has been sent or checked.
+    pub fn select_extension(
+        &mut self,
+        request_id: u64,
+        extension: NegotiatedExtension,
+    ) -> Result<(), WireSessionError> {
+        if request_id < self.next_extension_request_id()? || request_id == u64::MAX {
+            return Err(WireSessionError::InvalidRequestId);
+        }
+        self.last_request_id = request_id;
+        self.extension = Some(extension);
+        Ok(())
     }
 
     /// Reserves the host's next request before asynchronous writing starts.
@@ -139,6 +186,11 @@ impl WireSessionState {
             | (Phase::StartSent | Phase::StartRejected | Phase::StartAcceptedReceived, Op::Close) => {
                 Phase::Closing
             }
+            (Phase::ExitReceived, Op::Close)
+                if self.exit_cleanup == Some(CleanupStatus::Draining) && self.cleanup.is_none() =>
+            {
+                Phase::Closing
+            }
             _ => return Err(WireSessionError::InvalidState { phase: self.phase }),
         };
         let request = Request { id, operation };
@@ -187,6 +239,13 @@ impl WireSessionState {
             _ => return Err(WireSessionError::UnexpectedReply),
         };
         let phase = match self.phase {
+            Phase::ExitReceived
+                if self.exit_cleanup == Some(CleanupStatus::Draining)
+                    && cleanup
+                    && reply == Reply::CleanupRequested =>
+            {
+                Phase::Closing
+            }
             Phase::ExitReceived => Phase::ExitReceived,
             Phase::Closing if cleanup && reply == Reply::Rejected => self
                 .cleanup_origin
@@ -214,11 +273,11 @@ impl WireSessionState {
     pub fn exit(
         &mut self,
         prepare_request_id: u64,
-        final_report: bool,
+        cleanup: CleanupStatus,
     ) -> Result<(), WireSessionError> {
         use WireSessionPhase as Phase;
         if self.prepare_id != Some(prepare_request_id)
-            || self.final_exit
+            || self.exit_cleanup == Some(CleanupStatus::Complete)
             || !matches!(
                 self.phase,
                 Phase::ReadyReceived
@@ -233,7 +292,7 @@ impl WireSessionState {
             return Err(WireSessionError::UnexpectedReply);
         }
         self.phase = Phase::ExitReceived;
-        self.final_exit = final_report;
+        self.exit_cleanup = Some(cleanup);
         Ok(())
     }
 

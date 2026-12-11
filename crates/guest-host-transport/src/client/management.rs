@@ -6,14 +6,16 @@ use tokio::time::Instant;
 
 use super::GuestClient;
 use crate::connection::management;
-use crate::{ExecutionId, ExitReason, ExitStatus, Launch, Tree};
+use crate::{ExecutionId, ExitReason, ExitStatus, Launch, ManagedKind, Tree};
 
 /// Current state of an active or recently retained execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExecutionSummary {
     pub id: ExecutionId,
+    pub kind: ManagedKind,
     pub launch: Launch,
     pub tree: Tree,
+    /// Exit of the command or login launcher. The tree can still be active.
     pub primary: Option<ExitStatus>,
     /// The cleanup cause recorded by the guardian, when cleanup has begun.
     pub reason: Option<ExitReason>,
@@ -23,8 +25,18 @@ pub struct ExecutionSummary {
 #[derive(Debug)]
 pub struct ExecutionInspection {
     pub summary: ExecutionSummary,
-    pub command: Option<CommandPreview>,
-    pub execution_timeout: ExecutionTimeout,
+    pub details: ExecutionDetails,
+}
+
+/// Information recorded for the kind of execution returned by Inspect.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ExecutionDetails {
+    DetachedCommand {
+        command: Option<CommandPreview>,
+        execution_timeout: ExecutionTimeout,
+    },
+    /// The login launcher and tree are described by the summary.
+    LoginSession,
 }
 
 /// The prefix of the command retained by the broker.
@@ -48,6 +60,7 @@ pub enum ExecutionTimeout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StopResult {
     pub id: ExecutionId,
+    pub kind: ManagedKind,
     pub launch: Launch,
     pub primary: Option<ExitStatus>,
     /// The cleanup cause recorded by the guardian, when available.
@@ -78,9 +91,9 @@ impl GuestClient {
         .await
     }
 
-    /// Reads one execution, including its command preview and timeout. A missing
-    /// record in the current generation returns `None`. A different broker
-    /// generation returns [`io::ErrorKind::NotFound`].
+    /// Reads the execution's current state and its kind-specific details. A
+    /// missing record in the current generation returns `None`. A different
+    /// broker generation returns [`io::ErrorKind::NotFound`].
     pub async fn inspect_execution(
         &self,
         id: ExecutionId,

@@ -46,6 +46,7 @@ pub unsafe fn run(
             argv,
             envp,
             page_size,
+            false,
             #[cfg(feature = "network-ipv4")]
             crate::network::BootNetwork::default(),
         )
@@ -73,6 +74,7 @@ pub unsafe fn run_init(
             argv,
             envp,
             page_size,
+            true,
             #[cfg(feature = "network-ipv4")]
             config,
         )
@@ -93,7 +95,7 @@ pub unsafe fn run_with_network(
     page_size: usize,
 ) -> Result<core::convert::Infallible, BrokerError> {
     let config = unsafe { crate::network::BootNetwork::from_envp(envp, true) };
-    unsafe { run_inner(directory, executable, argv, envp, page_size, config) }
+    unsafe { run_inner(directory, executable, argv, envp, page_size, false, config) }
 }
 
 unsafe fn run_inner(
@@ -102,6 +104,7 @@ unsafe fn run_inner(
     argv: *const *const c_char,
     envp: *const *const c_char,
     page_size: usize,
+    booted: bool,
     #[cfg(feature = "network-ipv4")] config: crate::network::BootNetwork,
 ) -> Result<core::convert::Infallible, BrokerError> {
     if !executable.to_bytes().starts_with(b"/") {
@@ -150,6 +153,7 @@ unsafe fn run_inner(
             ready: ready.writer,
             exec_status: status_reader,
             parent,
+            booted,
         };
         let result = linux::setup_session(None)
             .at("detach broker session")

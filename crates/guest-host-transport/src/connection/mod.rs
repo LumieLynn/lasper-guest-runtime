@@ -4,11 +4,14 @@
 //! attempt so a replacement broker cannot silently change this connection's target.
 
 mod endpoint;
+mod extension;
 pub(crate) mod management;
 mod peer;
 mod socket;
 
-use lasper_guest_protocol::ControlLimits;
+pub use extension::{ExtensionExchangeError, ExtensionSelectError, ExtensionUnavailable};
+
+use lasper_guest_protocol::{ControlLimits, WireSessionState};
 use lasper_rootfs_path::RootfsAccess;
 use std::fmt;
 use std::fs::File;
@@ -35,6 +38,7 @@ pub struct BrokerConnection {
     peer: ProcessHandle,
     control: UnixControlStream,
     readiness: WorkerReadiness,
+    session: WireSessionState,
 }
 
 impl BrokerConnection {
@@ -106,6 +110,7 @@ impl BrokerConnection {
             peer,
             control,
             readiness,
+            session: WireSessionState::after_hello(HELLO_REQUEST_ID),
         })
     }
 
@@ -124,8 +129,8 @@ impl BrokerConnection {
         &self.readiness
     }
 
-    pub(crate) fn session_state(&self) -> lasper_guest_protocol::WireSessionState {
-        lasper_guest_protocol::WireSessionState::after_hello(HELLO_REQUEST_ID)
+    pub(crate) fn session_state(&self) -> WireSessionState {
+        self.session
     }
 
     pub fn recheck(&self) -> io::Result<()> {

@@ -1,8 +1,8 @@
 //! Peer capacity declarations and the effective limits installed after Hello.
 
 use crate::{
-    ControlFrameHeader, PayloadCodecError, CONTROL_FRAME_HEADER_BYTES, MAX_CONTROL_DESCRIPTORS,
-    MAX_CONTROL_FRAME_BYTES,
+    ControlFrameHeader, PayloadCodecError, ProfileCapacities, CONTROL_FRAME_HEADER_BYTES,
+    MAX_CONTROL_DESCRIPTORS, MAX_CONTROL_FRAME_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +104,15 @@ impl ControlLimits {
     }
 }
 
+impl ProfileCapacities {
+    pub(crate) const fn control_limits(&self) -> ControlLimits {
+        ControlLimits {
+            max_control_frame_bytes: self.max_control_frame_bytes,
+            max_descriptors: self.max_control_descriptors,
+        }
+    }
+}
+
 /// Validated limits that a transport can enforce immediately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EnforcedControlLimits(ControlLimits);
@@ -125,5 +134,5 @@ pub enum ControlLimitError {
 }
 
 #[cfg(test)]
-#[path = "../../tests/messages/limits.rs"]
+#[path = "../../tests/connection/limits.rs"]
 mod tests;

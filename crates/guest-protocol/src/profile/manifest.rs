@@ -66,9 +66,9 @@ pub struct MessageSchema {
 /// Acceptance limits for one profile. Build storage ceilings are computed from
 /// all registered profiles and must not replace these per-profile checks.
 ///
-/// Prepare metadata slots are fixed in `prepare/storage.rs`. Larger view arrays
-/// or account names may require revising that layout and its tests. Scratch is
-/// sized separately using `prepare_unescape_bytes`.
+/// Larger view arrays or account names may require resizing the fixed metadata
+/// slots in `session/prepare/storage.rs`. `prepare_unescape_bytes` sizes scratch
+/// separately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProfileCapacities {
     pub user_name_bytes: usize,
