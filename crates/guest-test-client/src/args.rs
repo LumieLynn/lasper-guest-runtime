@@ -8,7 +8,7 @@ use std::time::Duration;
 #[derive(Debug, Parser)]
 #[command(
     name = "lasper-guest-test-client",
-    about = "Run commands and interactive shells through a guest runtime",
+    about = "Run commands, shells and interactive logins through a guest runtime",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -21,11 +21,13 @@ enum Action {
     /// Run a command in the guest
     Exec(ExecOptions),
     /// Open the selected guest account's login shell
-    Shell(TargetOptions),
+    Shell(AccountTarget),
+    /// Open a terminal and let the guest prompt for login
+    Login(Target),
     /// List, inspect or stop managed executions
     Session {
         #[command(flatten)]
-        target: TargetOptions,
+        target: AccountTarget,
         #[command(subcommand)]
         operation: Management,
     },
@@ -44,22 +46,28 @@ pub(super) enum Management {
 }
 
 #[derive(Debug, clap::Args)]
-struct TargetOptions {
+pub(super) struct Target {
     /// Registered machine name on the host
     #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
-    machine: String,
+    pub(super) machine: String,
+    /// Broker socket path inside the guest root
+    #[arg(long, value_name = "PATH", default_value = crate::paths::BROKER_SOCKET, value_parser = absolute_guest_path)]
+    pub(super) socket: String,
+}
+
+#[derive(Debug, clap::Args)]
+struct AccountTarget {
+    #[command(flatten)]
+    target: Target,
     /// Existing guest account to run as
     #[arg(long, value_name = "USER", default_value = "root", value_parser = NonEmptyStringValueParser::new())]
     user: String,
-    /// Broker socket path inside the guest root
-    #[arg(long, value_name = "PATH", default_value = crate::paths::BROKER_SOCKET, value_parser = absolute_guest_path)]
-    socket: String,
 }
 
 #[derive(Debug, clap::Args)]
 struct ExecOptions {
     #[command(flatten)]
-    target: TargetOptions,
+    target: AccountTarget,
     /// Use an interactive PTY; requires a host terminal
     #[arg(long)]
     tty: bool,
@@ -92,21 +100,16 @@ pub struct Args {
     pub(super) invocation: Invocation,
 }
 
-#[derive(Debug)]
-pub(super) struct Target {
-    pub(super) machine: String,
-    pub(super) user: String,
-    pub(super) socket: String,
-}
-
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Invocation {
     Process(Process),
+    Login,
     Management(Management),
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct Process {
+    pub(super) user: String,
     pub(super) program: Program,
     pub(super) stdio: Stdio,
     pub(super) execution_timeout: Option<Duration>,
@@ -157,32 +160,30 @@ impl Args {
                     Stdio::Piped
                 };
                 (
-                    options.target,
+                    options.target.target,
                     Invocation::Process(Process {
+                        user: options.target.user,
                         program: Program::Argv(options.command),
                         stdio,
                         execution_timeout: options.timeout.map(Duration::from_secs),
                     }),
                 )
             }
-            Action::Shell(target) => (
+            Action::Shell(AccountTarget { target, user }) => (
                 target,
                 Invocation::Process(Process {
+                    user,
                     program: Program::LoginShell,
                     stdio: Stdio::Terminal,
                     execution_timeout: None,
                 }),
             ),
-            Action::Session { target, operation } => (target, Invocation::Management(operation)),
+            Action::Login(target) => (target, Invocation::Login),
+            Action::Session { target, operation } => {
+                (target.target, Invocation::Management(operation))
+            }
         };
-        Ok(Self {
-            target: Target {
-                machine: target.machine,
-                user: target.user,
-                socket: target.socket,
-            },
-            invocation,
-        })
+        Ok(Self { target, invocation })
     }
 }
 

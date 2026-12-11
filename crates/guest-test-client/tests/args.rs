@@ -7,13 +7,13 @@ fn process(args: Args) -> (Target, Process) {
     let Args { target, invocation } = args;
     match invocation {
         Invocation::Process(process) => (target, process),
-        Invocation::Management(_) => panic!("expected process invocation"),
+        Invocation::Login | Invocation::Management(_) => panic!("expected process invocation"),
     }
 }
 
 #[test]
 fn command_arguments_are_not_reparsed() {
-    let (target, process) = process(
+    let (_, process) = process(
         parse(&[
             "exec",
             "--machine",
@@ -35,19 +35,28 @@ fn command_arguments_are_not_reparsed() {
             "--user".into(),
         ])
     );
-    assert_eq!(target.user, "root");
+    assert_eq!(process.user, "root");
     assert_eq!(process.stdio, Stdio::Piped);
     assert_eq!(process.execution_timeout, None);
 }
 
 #[test]
 fn account_shell_is_interactive_without_a_command() {
-    let (target, process) =
-        process(parse(&["shell", "--machine", "demo", "--user", "alice"]).unwrap());
+    let (_, process) = process(parse(&["shell", "--machine", "demo", "--user", "alice"]).unwrap());
     assert_eq!(process.program, Program::LoginShell);
     assert_eq!(process.stdio, Stdio::Terminal);
-    assert_eq!(target.user, "alice");
+    assert_eq!(process.user, "alice");
     assert_eq!(process.execution_timeout, None);
+}
+
+#[test]
+fn login_is_a_separate_invocation_without_a_guest_account_argument() {
+    let args = parse(&["login", "--machine", "demo", "--socket", "/run/custom.sock"]).unwrap();
+    assert_eq!(args.invocation, Invocation::Login);
+    assert_eq!(args.target.machine, "demo");
+    assert_eq!(args.target.socket, "/run/custom.sock");
+    assert!(parse(&["login", "--machine", "demo", "--user", "alice"]).is_err());
+    assert!(parse(&["login", "--machine", "demo", "--", "/bin/sh"]).is_err());
 }
 
 #[test]
@@ -139,6 +148,7 @@ fn help_is_available_for_root_and_subcommands() {
         &["-h"][..],
         &["exec", "--help"][..],
         &["shell", "-h"][..],
+        &["login", "--help"][..],
         &["help", "exec"][..],
     ] {
         let error = parse(args).unwrap_err();
@@ -150,7 +160,7 @@ fn help_is_available_for_root_and_subcommands() {
 
 #[test]
 fn guest_help_arguments_are_not_client_help() {
-    let (target, process) = process(
+    let (_, process) = process(
         parse(&[
             "exec",
             "--machine",
@@ -165,7 +175,7 @@ fn guest_help_arguments_are_not_client_help() {
         ])
         .unwrap(),
     );
-    assert_eq!(target.user, "root");
+    assert_eq!(process.user, "root");
     assert_eq!(
         process.program,
         Program::Argv(vec![

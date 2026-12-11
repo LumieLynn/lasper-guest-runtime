@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use lasper_guest_host_transport::{
     Completion, DetachedLaunchError, ExecutionStatus, ExitReason, ExitReport, ExitStatus,
-    StartSubmission,
+    LoginLauncherExit, LoginStartError, StartSubmission,
 };
 
 #[derive(Debug)]
@@ -25,6 +25,13 @@ pub fn error_status(error: &anyhow::Error) -> u8 {
         .map(|failure| failure.0)
         .or_else(|| match error.downcast_ref::<DetachedLaunchError>() {
             Some(DetachedLaunchError::ExecFailed(errno)) => Some(*errno),
+            _ => None,
+        })
+        .or_else(|| match error.downcast_ref::<LoginStartError>() {
+            Some(LoginStartError::LaunchFailed { report, .. }) => match report.execution() {
+                ExecutionStatus::Failed { errno } => Some(errno),
+                _ => None,
+            },
             _ => None,
         });
     match exec_errno {
@@ -61,19 +68,29 @@ pub fn completion_status(completion: Completion) -> Result<u8> {
     )
 }
 
+pub fn login_status(launcher: LoginLauncherExit) -> Result<u8> {
+    if launcher.reason == ExitReason::WorkerExited {
+        return Ok(status_code(launcher.status));
+    }
+    Err(exit_error(launcher.reason, launcher.execution, launcher))
+}
+
 fn exit_status(report: ExitReport) -> Result<u8> {
     if let Some(status) = report.command_exit() {
-        return Ok(match status {
-            ExitStatus::Exited(code) => code,
-            ExitStatus::Signaled(signal) => 128 + signal,
-        });
+        return Ok(status_code(status));
     }
-    if let (ExitReason::ExecFailed, ExecutionStatus::Failed { errno }) =
-        (report.reason(), report.execution())
-    {
-        return Err(ExecFailure(errno).into());
+    Err(exit_error(report.reason(), report.execution(), report))
+}
+
+fn exit_error(
+    reason: ExitReason,
+    execution: ExecutionStatus,
+    observation: impl std::fmt::Debug,
+) -> anyhow::Error {
+    if let (ExitReason::ExecFailed, ExecutionStatus::Failed { errno }) = (reason, execution) {
+        return ExecFailure(errno).into();
     }
-    let failure = match report.reason() {
+    let failure = match reason {
         ExitReason::WorkerExited => "guest command exit could not be confirmed",
         ExitReason::PreparationExpired => "guest preparation expired",
         ExitReason::WorkerPreparationFailed => "guest process setup failed",
@@ -90,7 +107,14 @@ fn exit_status(report: ExitReport) -> Result<u8> {
         ExitReason::SupervisorStopped => "guest session supervisor was stopped",
         ExitReason::ExecutionTimedOut => "guest command exceeded its execution deadline",
     };
-    bail!("{failure}: {report:?}");
+    anyhow::anyhow!("{failure}: {observation:?}")
+}
+
+fn status_code(status: ExitStatus) -> u8 {
+    match status {
+        ExitStatus::Exited(code) => code,
+        ExitStatus::Signaled(signal) => 128 + signal,
+    }
 }
 
 #[cfg(test)]

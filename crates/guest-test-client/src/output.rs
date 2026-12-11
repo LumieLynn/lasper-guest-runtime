@@ -8,6 +8,20 @@ use lasper_guest_host_transport::{
 
 const INSPECT_LABEL_WIDTH: usize = "Execution timeout".len();
 
+pub fn login_session(output: &mut impl io::Write, id: ExecutionId) -> io::Result<()> {
+    writeln!(output, "Managed login session")?;
+    writeln!(output, "  Execution ID  {id}")?;
+    output.flush()
+}
+
+pub fn login_connected(output: &mut impl io::Write, machine: &str) -> io::Result<()> {
+    writeln!(
+        output,
+        "Connected to machine {machine}. Press ^] three times within 1s to disconnect."
+    )?;
+    output.flush()
+}
+
 pub fn execution_list(
     output: &mut impl io::Write,
     executions: &[ExecutionSummary],

@@ -11,7 +11,7 @@ anyhow = "1.0.103"
 clap = { workspace = true, features = ["derive"] }
 lasper-guest-host-transport = { path = "../guest-host-transport" }
 libc = "0.2"
-tokio = { version = "1", features = ["io-util", "io-std", "macros", "net", "rt", "signal", "time"] }
+tokio = { version = "1", features = ["io-util", "io-std", "macros", "net", "rt", "signal", "sync", "time"] }
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]

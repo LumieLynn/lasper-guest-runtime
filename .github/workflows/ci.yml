@@ -184,6 +184,7 @@ jobs:
           "$client" --help
           "$client" exec --help
           "$client" shell --help
+          "$client" login --help
       - name: Package verified binaries
         if: matrix.variant == 'standard' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: >-

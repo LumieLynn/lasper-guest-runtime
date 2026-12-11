@@ -8,9 +8,9 @@ mod terminal;
 
 use anyhow::{bail, Context, Result};
 use lasper_guest_host_transport::{
-    ClientOptions, DetachedProcessSpec, DetachedStartError, ExecutionId, GuestClient,
-    MachineTarget, Prepared, ProcessSpec, Program, SessionIo, StartOptions, StartOutcome, Stdio,
-    StopOutcome,
+    ClientOptions, DetachedProcessSpec, DetachedStartError, ExecutionId, GuestClient, LoginSpec,
+    LoginStartOutcome, LoginTerminal, MachineTarget, Prepared, ProcessSpec, Program, SessionIo,
+    StartOptions, StartOutcome, Stdio, StopOutcome,
 };
 use session::SessionAction;
 use std::{collections::BTreeMap, sync::Arc};
@@ -32,11 +32,13 @@ async fn run(args: args::Args) -> Result<u8> {
     match invocation {
         args::Invocation::Management(request) => run_management(&target, request).await,
         args::Invocation::Process(process) => run_process(&target, process).await,
+        args::Invocation::Login => run_login(&target).await,
     }
 }
 
 async fn run_process(target: &args::Target, process: args::Process) -> Result<u8> {
     let args::Process {
+        user,
         program,
         stdio,
         execution_timeout,
@@ -45,7 +47,7 @@ async fn run_process(target: &args::Target, process: args::Process) -> Result<u8
         let args::Program::Argv(argv) = program else {
             bail!("detached execution requires a command");
         };
-        return run_detached(target, argv, execution_timeout).await;
+        return run_detached(target, user, argv, execution_timeout).await;
     }
     let terminal_mode = stdio == args::Stdio::Terminal;
     let mut stop = session::StopSignals::new(terminal_mode)?;
@@ -62,7 +64,8 @@ async fn run_process(target: &args::Target, process: args::Process) -> Result<u8
         _ = stop.recv() => bail!("guest command cancelled before Start"),
         prepared = async {
             let client = connect(target).await?;
-            prepare(&client, target, program, stdio, &options).await
+            let deadline = Instant::now() + Duration::from_secs(5);
+            prepare(&client, user, program, stdio, &options, deadline).await
         } => prepared?,
     };
     // Check for a pending stop before polling Start, even when Prepare just succeeded.
@@ -127,8 +130,53 @@ async fn run_process(target: &args::Target, process: args::Process) -> Result<u8
     outcome::completion_status(completion)
 }
 
+async fn run_login(target: &args::Target) -> Result<u8> {
+    let mut stop = session::StopSignals::new(true)?;
+    let terminal = terminal::Terminal::open()?;
+    let spec = LoginSpec {
+        size: terminal.size()?,
+        terminal: LoginTerminal {
+            term: std::env::var("TERM").ok(),
+            colorterm: std::env::var("COLORTERM").ok(),
+            no_color: std::env::var("NO_COLOR").ok(),
+        },
+    };
+    let preparation = tokio::select! {
+        biased;
+        _ = stop.recv() => bail!("guest login cancelled before Start"),
+        result = async {
+            let client = connect(target).await?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            Ok::<_, anyhow::Error>(client.prepare_login(spec, deadline).await?)
+        } => result?,
+    };
+    let id = preparation.id();
+    output::login_session(&mut std::io::stderr().lock(), id)?;
+    let start = tokio::select! {
+        biased;
+        _ = stop.recv() => bail!("login startup interrupted for execution {id}. Use session inspect with the same machine and socket"),
+        result = preparation.start(Instant::now() + Duration::from_secs(5)) => result?,
+    };
+    let (session, pty, interactive) = match start {
+        LoginStartOutcome::Accepted { session, pty } => (session, pty, true),
+        LoginStartOutcome::Reported { session, pty, .. } => (session, pty, false),
+    };
+    if interactive {
+        // The terminal relay can proceed if stderr closes after Start.
+        let _ = output::login_connected(&mut std::io::stderr().lock(), &target.machine);
+    }
+    tokio::select! {
+        _ = stop.recv() => Ok(128 + libc::SIGTERM as u8),
+        result = terminal.relay_login(pty, interactive, session.wait_for_launcher()) => match result? {
+            Some(launcher) => outcome::login_status(launcher),
+            None => Ok(0),
+        },
+    }
+}
+
 async fn run_detached(
     target: &args::Target,
+    user: String,
     argv: Vec<String>,
     execution_timeout: Option<Duration>,
 ) -> Result<u8> {
@@ -140,7 +188,7 @@ async fn run_detached(
             let client = connect(target).await?;
             let preparation = client.prepare_detached(
                 DetachedProcessSpec {
-                    user: target.user.clone(),
+                    user,
                     argv,
                     environment: BTreeMap::new(),
                     execution_timeout,
@@ -215,35 +263,38 @@ async fn connect(target_options: &args::Target) -> Result<GuestClient> {
 
 async fn prepare(
     client: &GuestClient,
-    target: &args::Target,
+    user: String,
     program: args::Program,
     stdio: args::Stdio,
     options: &StartOptions,
+    deadline: Instant,
 ) -> Result<Prepared> {
-    let mut environment = BTreeMap::new();
-    if stdio == args::Stdio::Terminal {
-        for name in ["TERM", "COLORTERM", "NO_COLOR"] {
-            if let Ok(value) = std::env::var(name) {
-                environment.insert(name.into(), value);
-            }
-        }
-    }
+    let stdio = match (stdio, options.terminal_size) {
+        (args::Stdio::Terminal, Some(size)) => Stdio::Terminal { size },
+        (args::Stdio::Piped, None) => Stdio::Piped,
+        _ => bail!("execution mode and host terminal do not match"),
+    };
+    let program = match program {
+        args::Program::Argv(argv) => Program::Argv(argv),
+        args::Program::LoginShell => Program::LoginShell,
+    };
+    let environment = match stdio {
+        Stdio::Terminal { .. } => ["TERM", "COLORTERM", "NO_COLOR"]
+            .into_iter()
+            .filter_map(|name| Some((name.into(), std::env::var(name).ok()?)))
+            .collect(),
+        Stdio::Piped => BTreeMap::new(),
+    };
     let spec = ProcessSpec {
-        user: target.user.clone(),
-        program: match program {
-            args::Program::LoginShell => Program::LoginShell,
-            args::Program::Argv(argv) => Program::Argv(argv),
-        },
-        stdio: match (stdio, options.terminal_size) {
-            (args::Stdio::Terminal, Some(size)) => Stdio::Terminal { size },
-            (args::Stdio::Piped, None) => Stdio::Piped,
-            _ => bail!("execution mode and host terminal do not match"),
-        },
+        user,
+        program,
+        stdio,
         environment,
     };
-    Ok(client
-        .prepare_with_start_options(spec, options, Instant::now() + Duration::from_secs(5))
-        .await?)
+    let prepared = client
+        .prepare_with_start_options(spec, options, deadline)
+        .await?;
+    Ok(prepared)
 }
 
 async fn report_detached_launch(client: &GuestClient, id: ExecutionId) -> Result<u8> {
