@@ -51,9 +51,14 @@ impl<'a> Input<'a> {
                 mut reader,
                 mut deadline,
             } => {
-                let progress = reader
-                    .advance_with_budget(budget)
-                    .map_err(GuardianError::Control)?;
+                let progress = match reader.advance_with_budget(budget) {
+                    // A disconnect can reach recvmsg before poll reports HUP.
+                    // EOF after any header byte still means a truncated frame.
+                    Err(TransportError::UnexpectedEof) if !reader.has_started() => {
+                        return Ok(InputProgress::Disconnected);
+                    }
+                    result => result.map_err(GuardianError::Control)?,
+                };
                 if reader.has_started() {
                     deadline.get_or_insert(now.saturating_add(IO_TIMEOUT_MS));
                 }
@@ -95,6 +100,7 @@ impl<'a> Input<'a> {
 }
 
 pub(super) enum InputProgress<'a> {
+    Disconnected,
     Pending(Input<'a>),
     Complete(GuestReceivedFrame<Mapping>),
 }

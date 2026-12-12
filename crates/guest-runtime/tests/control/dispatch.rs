@@ -47,6 +47,7 @@ fn expired_at_dispatch(context: GuardianContext) -> i32 {
         let mut input = Input::new(context.connection())?;
         let frame = loop {
             match input.advance(now, &mut IoBudget::new())? {
+                InputProgress::Disconnected => return Err(GuardianError::InvalidStatus),
                 InputProgress::Complete(frame) => break frame,
                 InputProgress::Pending(next) => input = next,
             }

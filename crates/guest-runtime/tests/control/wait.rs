@@ -168,6 +168,32 @@ fn launcher_exit_is_sent_after_a_pending_start_reply_in_the_same_turn() {
 }
 
 #[test]
+fn control_read_distinguishes_disconnect_from_a_truncated_header() {
+    use crate::transport::GuestControlStream;
+    use std::{io::Write, os::fd::IntoRawFd, os::unix::net::UnixStream};
+
+    for partial in [false, true] {
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        // SAFETY: The connected guest endpoint moves exclusively into the stream.
+        let connection = unsafe { GuestControlStream::from_raw_fd(guest.into_raw_fd()) };
+        let input = Input::new(&connection).unwrap();
+        if partial {
+            host.write_all(&[1]).unwrap();
+        }
+        host.shutdown(Shutdown::Write).unwrap();
+        let result = input.advance(0, &mut IoBudget::new());
+        if partial {
+            assert!(matches!(
+                result,
+                Err(GuardianError::Control(TransportError::UnexpectedEof))
+            ));
+        } else {
+            assert!(matches!(result, Ok(InputProgress::Disconnected)));
+        }
+    }
+}
+
+#[test]
 fn disconnect_restores_nonblocking_reads_on_the_shared_login_master() {
     exercise(Scenario::DetachedIdleTerminal);
 }

@@ -358,6 +358,7 @@ impl ControlLoop<'_, '_> {
                 None => Input::new(self.context.connection())?,
             };
             match reader.advance(now, budget)? {
+                InputProgress::Disconnected => self.close_connection(guardian, now),
                 InputProgress::Pending(reader) => self.input = Some(reader),
                 InputProgress::Complete(frame) => {
                     self.sending_reply = super::dispatch::dispatch(

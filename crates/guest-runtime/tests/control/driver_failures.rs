@@ -191,7 +191,9 @@ fn prepare_failure(
         loop {
             reader = match reader.advance(now, &mut IoBudget::new())? {
                 InputProgress::Pending(next) => next,
-                InputProgress::Complete(_) => return Err(GuardianError::InvalidStatus),
+                InputProgress::Disconnected | InputProgress::Complete(_) => {
+                    return Err(GuardianError::InvalidStatus);
+                }
             };
             if reader.deadline_ms().is_some() {
                 break;
@@ -215,6 +217,7 @@ fn queue_recheck_reply(
     let mut reader = Input::new(driver.context.connection())?;
     let frame = loop {
         match reader.advance(now, &mut IoBudget::new())? {
+            InputProgress::Disconnected => return Err(GuardianError::InvalidStatus),
             InputProgress::Complete(frame) => break frame,
             InputProgress::Pending(next) => reader = next,
         }
