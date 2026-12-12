@@ -4,6 +4,39 @@ fn offer() -> HelloOffer {
 }
 
 #[test]
+fn common_capabilities_survive_either_peer_using_only_the_base_wire_version() {
+    let full = offer().with_extension_negotiation();
+    for features in [
+        FeatureSet::WORKER_PIDFD,
+        FeatureSet::WORKER_PIDFD.union(FeatureSet::EXECUTION_TIMEOUT),
+        FeatureSet::WORKER_PIDFD.union(FeatureSet::MANAGED_EXECUTION),
+        FeatureSet::SUPPORTED,
+    ] {
+        let peer = HelloOffer {
+            protocols: ProtocolRange {
+                max_minor: 1,
+                ..full.protocols
+            },
+            supported_features: features.union(FeatureSet::from_bits(1 << 60)),
+            ..full
+        }
+        .with_extension_negotiation();
+        for (host, guest) in [(full, peer), (peer, full)] {
+            let request = HelloRequest::from_offer(host, features).unwrap();
+            let (response, selected) =
+                HelloResponse::accept(request, guest, BrokerId::new([1; 16])).unwrap();
+            assert_eq!(selected.profile().version().minor, 0);
+            assert_eq!(selected.features(), features);
+            assert!(selected.supports_extension_negotiation());
+            assert_eq!(
+                request.negotiate_protocol(ProtocolVersion::BOOTSTRAP, response),
+                Ok(selected)
+            );
+        }
+    }
+}
+
+#[test]
 fn larger_peer_capacity_is_intersected_before_enforcing_local_storage() {
     let local = offer();
     let larger_limits = ControlLimits::new(u32::MAX, u16::MAX).unwrap();
@@ -24,7 +57,7 @@ fn larger_peer_capacity_is_intersected_before_enforcing_local_storage() {
             HelloResponse::accept(request, guest, BrokerId::new([1; 16])).unwrap();
         assert_eq!(
             selected.profile().version(),
-            ProtocolVersion { major: 1, minor: 1 }
+            ProtocolVersion { major: 1, minor: 0 }
         );
         assert_eq!(selected.limits().get(), local.limits);
         let length = response.encode_payload(&mut bytes).unwrap();
@@ -53,11 +86,7 @@ fn larger_peer_capacity_is_intersected_before_enforcing_local_storage() {
 
 #[test]
 fn hello_and_artifact_identity_advertise_the_manifest_features() {
-    let compiled = protocol_profiles()
-        .iter()
-        .fold(FeatureSet::EMPTY, |features, profile| {
-            features.union(profile.features())
-        });
+    let compiled = FeatureSet::SUPPORTED;
     let request = HelloRequest::new(compiled, ControlLimits::CURRENT).unwrap();
     assert_eq!(request.offer().supported_features, compiled);
     assert_eq!(
@@ -88,7 +117,7 @@ fn selected_profile_owns_capacities_and_feature_requirements() {
     let selected = negotiate_hello(request, offer()).unwrap();
     assert_eq!(
         selected.profile().version(),
-        ProtocolVersion { major: 1, minor: 1 }
+        ProtocolVersion { major: 1, minor: 0 }
     );
     assert_eq!(selected.profile().capacities(), &V1_0_CAPACITIES);
     assert_eq!(selected.limits().get(), request.limits());

@@ -35,7 +35,7 @@ fn hello_request_round_trips_as_bounded_json() {
     let length = request.encode_payload(&mut payload).unwrap();
     assert_eq!(
         &payload[..length],
-        br#"{"offer":{"protocols":{"major":1,"min_minor":0,"max_minor":1},"supported_features":7,"limits":{"max_control_frame_bytes":1048576,"max_descriptors":4}},"required_features":3}"#
+        br#"{"offer":{"protocols":{"major":1,"min_minor":0,"max_minor":0},"supported_features":7,"limits":{"max_control_frame_bytes":1048576,"max_descriptors":4}},"required_features":3}"#
     );
     let decoded = HelloRequest::decode_payload(&payload[..length]).unwrap();
 

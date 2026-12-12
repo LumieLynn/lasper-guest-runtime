@@ -48,7 +48,6 @@ impl RuntimeIdentity {
             "the protocol manifest must not be empty"
         );
         let mut build_protocol_version = profiles[0].version();
-        let mut compiled_features = FeatureSet::EMPTY;
         let mut compiled_max_control_frame_bytes = 0;
         let mut index = 0;
         while index < profiles.len() {
@@ -60,7 +59,6 @@ impl RuntimeIdentity {
             {
                 build_protocol_version = version;
             }
-            compiled_features = compiled_features.union(profile.features());
             let frame_bytes = profile.capacities().max_control_frame_bytes;
             if frame_bytes > compiled_max_control_frame_bytes {
                 compiled_max_control_frame_bytes = frame_bytes;
@@ -70,7 +68,7 @@ impl RuntimeIdentity {
         Self {
             architecture,
             build_protocol_version,
-            compiled_features,
+            compiled_features: FeatureSet::SUPPORTED,
             compiled_max_control_frame_bytes,
         }
     }

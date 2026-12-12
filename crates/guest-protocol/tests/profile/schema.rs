@@ -5,7 +5,7 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::boxed::Box;
 
-const MARKER: FeatureSet = FeatureSet::from_bits(1 << 62);
+const MARKER: FeatureSet = FeatureSet::MANAGED_EXECUTION;
 
 pub(super) const fn fields(schema: SchemaId) -> super::fields::SchemaFields {
     let required: &'static [&'static str] = match schema {
@@ -351,7 +351,6 @@ fn profiles() -> &'static [ProtocolProfile] {
         },
         ProtocolProfile {
             version: ProtocolVersion { major: 1, minor: 1 },
-            features: base.features().union(MARKER),
             messages: Box::leak(messages.into_boxed_slice()),
             capacities: ProfileCapacities {
                 max_control_frame_bytes: 8192,

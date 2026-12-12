@@ -3,8 +3,8 @@
 use core::fmt::Write;
 use lasper_guest_protocol::{
     managed::{
-        response_header, Inspection, Request, Status, REQUEST_BYTES, RESPONSE_HEADER_BYTES,
-        STATUS_BYTES,
+        response_header, Inspection, ManagedKinds, Request, Status, KINDS_ACCEPTED, REQUEST_BYTES,
+        RESPONSE_HEADER_BYTES, STATUS_BYTES,
     },
     BrokerId,
 };
@@ -36,10 +36,12 @@ pub(super) struct Management {
 struct Connection {
     socket: Descriptor,
     deadline_ms: u64,
+    kinds: Option<ManagedKinds>,
     io: ConnectionIo,
 }
 
 enum ConnectionIo {
+    Acknowledging,
     Reading {
         request: [u8; REQUEST_BYTES],
         received: usize,
@@ -109,7 +111,7 @@ impl Management {
             .flatten()
             .map(|connection| {
                 let mut fd = PollFd::new(connection.socket.raw());
-                if matches!(connection.io, ConnectionIo::Writing { .. }) {
+                if !matches!(connection.io, ConnectionIo::Reading { .. }) {
                     fd.events = POLLOUT;
                 }
                 fds.push(fd);
@@ -124,6 +126,7 @@ impl Connection {
         Self {
             socket,
             deadline_ms: now.saturating_add(IO_TIMEOUT_MS),
+            kinds: None,
             io: ConnectionIo::Reading {
                 request: [0; REQUEST_BYTES],
                 received: 0,
@@ -133,6 +136,7 @@ impl Connection {
 
     fn advance(&mut self, id: BrokerId, registry: &mut Registry) -> bool {
         match &mut self.io {
+            ConnectionIo::Acknowledging => self.acknowledge(),
             ConnectionIo::Writing { response, sent } => {
                 Self::send_response(&self.socket, response, sent)
             }
@@ -149,7 +153,16 @@ impl Connection {
                 let Some(request) = Request::decode(*request) else {
                     return false;
                 };
-                let response = match Response::build(request, id, registry) {
+                if let Request::AdvertiseKinds(kinds) = request {
+                    if self.kinds.is_some() {
+                        return false;
+                    }
+                    self.kinds = Some(kinds);
+                    self.io = ConnectionIo::Acknowledging;
+                    return self.acknowledge();
+                }
+                let kinds = self.kinds.unwrap_or(ManagedKinds::LEGACY);
+                let response = match Response::build(request, id, registry, kinds) {
                     Ok(response) => response,
                     Err(errno) => {
                         let _ = writeln!(
@@ -169,6 +182,21 @@ impl Connection {
         }
     }
 
+    fn acknowledge(&mut self) -> bool {
+        let result = crate::socket::send(self.socket.raw(), &[KINDS_ACCEPTED], MSG_NOSIGNAL);
+        match linux::result_or_errno(result) {
+            Ok(1) => {
+                self.io = ConnectionIo::Reading {
+                    request: [0; REQUEST_BYTES],
+                    received: 0,
+                };
+                true
+            }
+            Err(EAGAIN) => true,
+            _ => false,
+        }
+    }
+
     fn send_response(socket: &Descriptor, response: &Response, sent: &mut usize) -> bool {
         let response = response.bytes();
         let result = crate::socket::send(socket.raw(), &response[*sent..], MSG_NOSIGNAL);
@@ -184,15 +212,21 @@ impl Connection {
 }
 
 impl Response {
-    fn build(request: Request, id: BrokerId, registry: &mut Registry) -> Result<Self, i32> {
+    fn build(
+        request: Request,
+        id: BrokerId,
+        registry: &mut Registry,
+        kinds: ManagedKinds,
+    ) -> Result<Self, i32> {
         match request {
-            Request::List => Self::list(id, registry),
+            Request::List => Self::list(id, registry, kinds),
             Request::Inspect(execution) if execution.broker == id => {
-                Self::inspection(id, registry.inspect(execution.preparation))
+                let record = registry.inspect(execution.preparation);
+                Self::inspection(id, record.filter(|r| kinds.contains(r.status.kind)))
             }
             Request::Stop(execution) if execution.broker == id => Ok(Self::single(
                 id,
-                registry.request_stop(execution.preparation),
+                registry.request_stop(execution.preparation, kinds),
             )),
             _ => Ok(Self::single(id, None)),
         }
@@ -211,18 +245,18 @@ impl Response {
         Ok(Self::Mapped(bytes))
     }
 
-    fn list(id: BrokerId, registry: &Registry) -> Result<Self, i32> {
+    fn list(id: BrokerId, registry: &Registry, kinds: ManagedKinds) -> Result<Self, i32> {
         // Send a snapshot so later reaping cannot change a partially sent list.
-        let count = u32::try_from(registry.list().count()).map_err(|_| EFBIG)?;
+        let count = u32::try_from(registry.list(kinds).count()).map_err(|_| EFBIG)?;
         if count <= 1 {
-            return Ok(Self::single(id, registry.list().next()));
+            return Ok(Self::single(id, registry.list(kinds).next()));
         }
         let mut bytes = Mapping::new(RESPONSE_HEADER_BYTES + count as usize * STATUS_BYTES)?;
         bytes.dont_fork()?;
         let (header, records) = bytes.as_mut().split_at_mut(RESPONSE_HEADER_BYTES);
         header.copy_from_slice(&response_header(id, count));
         let (records, _) = records.as_chunks_mut::<STATUS_BYTES>();
-        for (record, status) in records.iter_mut().zip(registry.list()) {
+        for (record, status) in records.iter_mut().zip(registry.list(kinds)) {
             *record = status.encode();
         }
         Ok(Self::Mapped(bytes))

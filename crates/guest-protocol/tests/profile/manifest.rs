@@ -13,7 +13,7 @@ fn profile_field_lists_reference_the_selected_typed_codec() {
                     schema.required_fields.contains(&field.path)
                         || schema.optional_fields.contains(&field.path)
                 );
-                assert!(profile.features().contains(field.requires));
+                assert!(FeatureSet::SUPPORTED.contains(field.requires));
             }
         }
     }
@@ -64,19 +64,11 @@ fn build_storage_combines_independent_profile_maxima() {
 }
 
 #[test]
-fn each_profile_advertises_exactly_the_features_introduced_by_its_version() {
+fn wire_contracts_require_only_implemented_base_features() {
     for profile in protocol_profiles() {
-        assert_eq!(profile.features(), features_for(profile.version()));
-        assert!(profile.features().contains(profile.required_features()));
-    }
-    for definition in FEATURE_MANIFEST {
-        assert!(features_for(definition.introduced).contains(definition.feature));
-        if definition.introduced.minor > 0 {
-            let previous = ProtocolVersion {
-                minor: definition.introduced.minor - 1,
-                ..definition.introduced
-            };
-            assert!(!features_for(previous).contains(definition.feature));
+        assert!(FeatureSet::SUPPORTED.contains(profile.required_features()));
+        for schema in profile.messages() {
+            assert!(FeatureSet::SUPPORTED.contains(schema.required_features));
         }
     }
 }

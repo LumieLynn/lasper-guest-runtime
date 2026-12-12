@@ -48,11 +48,6 @@ pub struct FeatureField {
     pub path: &'static str,
     pub requires: FeatureSet,
 }
-#[derive(Clone, Copy, Debug)]
-pub struct FeatureDefinition {
-    pub feature: FeatureSet,
-    pub introduced: ProtocolVersion,
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MessageSchema {
     pub kind: MessageKind,
@@ -104,7 +99,6 @@ pub struct ProtocolProfile {
     pub(super) version: ProtocolVersion,
     pub(super) capacities: ProfileCapacities,
     pub(super) messages: &'static [MessageSchema],
-    pub(super) features: FeatureSet,
     pub(super) required_features: FeatureSet,
     pub(super) identity_schema: IdentitySchemaId,
     pub(super) required_behaviors: &'static [RequiredBehavior],
@@ -118,9 +112,6 @@ impl ProtocolProfile {
     }
     pub const fn messages(&self) -> &'static [MessageSchema] {
         self.messages
-    }
-    pub const fn features(&self) -> FeatureSet {
-        self.features
     }
     pub const fn required_features(&self) -> FeatureSet {
         self.required_features
@@ -247,52 +238,15 @@ const fn build_capacities(profiles: &[ProtocolProfile]) -> ProfileCapacities {
     }
     result
 }
-pub const FEATURE_MANIFEST: &[FeatureDefinition] = &[
-    FeatureDefinition {
-        feature: FeatureSet::WORKER_PIDFD,
-        introduced: ProtocolVersion { major: 1, minor: 0 },
-    },
-    FeatureDefinition {
-        feature: FeatureSet::EXECUTION_TIMEOUT,
-        introduced: ProtocolVersion { major: 1, minor: 0 },
-    },
-    FeatureDefinition {
-        feature: FeatureSet::MANAGED_EXECUTION,
-        introduced: ProtocolVersion { major: 1, minor: 1 },
-    },
-];
-const PROFILE_1_0: ProtocolProfile = ProtocolProfile {
+const BASE: ProtocolProfile = ProtocolProfile {
     version: ProtocolVersion { major: 1, minor: 0 },
     capacities: V1_0_CAPACITIES,
     messages: MESSAGES,
-    features: features_for(ProtocolVersion { major: 1, minor: 0 }),
     required_features: FeatureSet::WORKER_PIDFD,
     identity_schema: IdentitySchemaId::IdentityV1,
     required_behaviors: BEHAVIORS,
 };
-static PROFILES: &[ProtocolProfile] = &[
-    PROFILE_1_0,
-    ProtocolProfile {
-        version: ProtocolVersion { major: 1, minor: 1 },
-        features: features_for(ProtocolVersion { major: 1, minor: 1 }),
-        ..PROFILE_1_0
-    },
-];
-
-const fn features_for(version: ProtocolVersion) -> FeatureSet {
-    let mut features = FeatureSet::EMPTY;
-    let mut index = 0;
-    while index < FEATURE_MANIFEST.len() {
-        let definition = FEATURE_MANIFEST[index];
-        if definition.introduced.major == version.major
-            && definition.introduced.minor <= version.minor
-        {
-            features = features.union(definition.feature);
-        }
-        index += 1;
-    }
-    features
-}
+static PROFILES: &[ProtocolProfile] = &[BASE];
 pub const fn protocol_profiles() -> &'static [ProtocolProfile] {
     PROFILES
 }

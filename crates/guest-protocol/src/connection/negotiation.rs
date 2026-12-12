@@ -1,4 +1,4 @@
-//! Selects a registered profile and narrows its features and frame limits.
+//! Selects a wire schema and negotiates independent capabilities and limits.
 
 use crate::{
     protocol_profiles, ControlLimits, EnforcedControlLimits, FeatureSet, HelloRequest,
@@ -52,7 +52,7 @@ impl HelloOffer {
         self.limits.validate()
     }
 
-    /// Advertises the codecs and features registered in this build's manifest.
+    /// Advertises the wire versions and base capabilities implemented here.
     /// Call after checking the runtime prerequisites of those features.
     pub const fn local(limits: ControlLimits) -> Self {
         offer_from_profiles(protocol_profiles(), limits)
@@ -72,7 +72,6 @@ pub(crate) const fn offer_from_profiles(
         min_minor: profiles[0].version().minor,
         max_minor: profiles[0].version().minor,
     };
-    let mut features = FeatureSet::EMPTY;
     let mut frame_bytes = 0;
     let mut descriptors = 0;
     let mut index = 0;
@@ -89,7 +88,6 @@ pub(crate) const fn offer_from_profiles(
         if minor > protocols.max_minor {
             protocols.max_minor = minor;
         }
-        features = features.union(profile.features());
         let capacities = profile.capacities();
         if capacities.max_control_frame_bytes > frame_bytes {
             frame_bytes = capacities.max_control_frame_bytes;
@@ -121,7 +119,7 @@ pub(crate) const fn offer_from_profiles(
     };
     HelloOffer {
         protocols,
-        supported_features: features,
+        supported_features: FeatureSet::SUPPORTED,
         limits: limits.intersect(compiled_limits),
     }
 }
@@ -249,7 +247,7 @@ pub(crate) fn negotiate_with(
     let features = host
         .base_features()
         .intersection(guest.base_features())
-        .intersection(profile.features());
+        .intersection(FeatureSet::SUPPORTED);
     let required = request
         .required_features()
         .union(profile.required_features());

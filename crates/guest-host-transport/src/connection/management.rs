@@ -35,6 +35,20 @@ pub(crate) async fn exchange<T>(
             .await
             .map_err(io::Error::other)?;
         let peer = peer::identify(&stream, target)?;
+        if !advertise_kinds(&mut stream).await? {
+            // Original LGS3 brokers close on unknown operations. Only the
+            // advertisement has been sent, so even Stop is submitted once.
+            drop(stream);
+            stream = connect_endpoint(target, &path, deadline)
+                .await
+                .map_err(io::Error::other)?;
+            let legacy = peer::identify(&stream, target)?;
+            if legacy.pidfd_inode()? != peer.pidfd_inode()? {
+                return Err(io::Error::other(
+                    "management broker changed during negotiation",
+                ));
+            }
+        }
         stream.write_all(&request.encode()).await?;
         let response = read(&mut stream).await?;
         target.verify_process(&peer)?;
@@ -42,6 +56,17 @@ pub(crate) async fn exchange<T>(
     })
     .await
     .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+async fn advertise_kinds(stream: &mut UnixStream) -> io::Result<bool> {
+    let offer = Request::AdvertiseKinds(managed::ManagedKinds::SUPPORTED);
+    stream.write_all(&offer.encode()).await?;
+    let mut ack = [0];
+    match stream.read(&mut ack).await? {
+        0 => Ok(false),
+        1 if ack[0] == managed::KINDS_ACCEPTED => Ok(true),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
 
 async fn read_header(stream: &mut UnixStream) -> io::Result<(BrokerId, usize)> {

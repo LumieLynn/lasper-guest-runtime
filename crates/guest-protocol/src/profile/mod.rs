@@ -1,4 +1,4 @@
-//! Registered wire schemas, capacities and base capabilities by version.
+//! Registered wire schemas, capacities and required behaviors.
 
 mod fields;
 mod manifest;

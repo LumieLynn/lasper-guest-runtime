@@ -1,6 +1,8 @@
 use core::fmt::Write;
 use lasper_guest_protocol::{
-    managed::{CommandPreview, Inspection, InspectionDetails, ManagedKind, Status, Tree},
+    managed::{
+        CommandPreview, Inspection, InspectionDetails, ManagedKind, ManagedKinds, Status, Tree,
+    },
     PreparationId,
 };
 
@@ -193,11 +195,12 @@ impl Registry {
         }
     }
 
-    pub(super) fn list(&self) -> impl Iterator<Item = Status> + '_ {
+    pub(super) fn list(&self, kinds: ManagedKinds) -> impl Iterator<Item = Status> + '_ {
         self.guardians
             .iter()
             .filter_map(|child| child.execution.map(|execution| execution.status))
             .chain(self.retained().map(|(_, record)| record.status))
+            .filter(move |status| kinds.contains(status.kind))
     }
 
     pub(super) fn inspect(&self, id: PreparationId) -> Option<Inspection> {
@@ -226,13 +229,17 @@ impl Registry {
         })
     }
 
-    pub(super) fn request_stop(&mut self, id: PreparationId) -> Option<Status> {
+    pub(super) fn request_stop(
+        &mut self,
+        id: PreparationId,
+        kinds: ManagedKinds,
+    ) -> Option<Status> {
         for guardian in self.guardians.iter_mut() {
             let Some(execution) = &mut guardian.execution else {
                 continue;
             };
             let status = &mut execution.status;
-            if status.preparation != id {
+            if status.preparation != id || !kinds.contains(status.kind) {
                 continue;
             }
             if status.tree == Tree::Active {
@@ -247,7 +254,7 @@ impl Registry {
         }
         self.retained()
             .map(|(_, execution)| execution.status)
-            .find(|status| status.preparation == id)
+            .find(|status| status.preparation == id && kinds.contains(status.kind))
     }
 
     fn remember_command(&mut self, pid: i32, command: CommandPreview) {

@@ -33,6 +33,44 @@ fn preview() -> lasper_guest_protocol::managed::CommandPreview {
 }
 
 #[test]
+fn list_filters_active_and_retained_records_by_client_support() {
+    let mut registry = Registry::new();
+    registry.guardians.reserve_capacity(3).unwrap();
+    let mut shell = guardian(1, Tree::Complete);
+    shell.execution.as_mut().unwrap().status.kind = ManagedKind::ShellSession;
+    registry.guardians.push(shell);
+    registry.guardians.push(guardian(2, Tree::Active));
+    let mut login = guardian(3, Tree::Active);
+    login.execution.as_mut().unwrap().status.kind = ManagedKind::LoginSession;
+    registry.guardians.push(login);
+    for retained in [false, true] {
+        if retained {
+            assert!(registry.reaped(1));
+        }
+        let mut visible = registry.list(ManagedKinds::LEGACY);
+        assert_eq!(visible.next().unwrap().kind, ManagedKind::DetachedCommand);
+        assert_eq!(visible.next().unwrap().kind, ManagedKind::LoginSession);
+        assert!(visible.next().is_none());
+        assert_eq!(registry.list(ManagedKinds::SUPPORTED).count(), 3);
+        let shell_only = ManagedKinds::EMPTY.with(ManagedKind::ShellSession);
+        assert_eq!(registry.list(shell_only).count(), 1);
+    }
+}
+
+#[test]
+fn unsupported_kinds_cannot_be_stopped() {
+    let mut registry = Registry::new();
+    registry.guardians.reserve_capacity(1).unwrap();
+    let mut child = guardian(1, Tree::Active);
+    child.execution.as_mut().unwrap().status.kind = ManagedKind::ShellSession;
+    registry.guardians.push(child);
+    let id = PreparationId::new([1; 16]);
+    assert_eq!(registry.request_stop(id, ManagedKinds::LEGACY), None);
+    assert_eq!(registry.inspect(id).unwrap().status.tree, Tree::Active);
+    assert!(registry.request_stop(id, ManagedKinds::SUPPORTED).is_some());
+}
+
+#[test]
 fn list_keeps_active_records_then_the_last_64_reaped() {
     let mut registry = Registry::new();
     registry.guardians.reserve_capacity(2).unwrap();
@@ -61,7 +99,7 @@ fn list_keeps_active_records_then_the_last_64_reaped() {
         assert!(registry.reaped(i32::from(number)));
     }
 
-    let mut list = registry.list();
+    let mut list = registry.list(ManagedKinds::SUPPORTED);
     assert_eq!(list.next().unwrap().tree, Tree::Active);
     for number in (4..=67).rev() {
         let status = list.next().unwrap();
@@ -251,7 +289,10 @@ fn stop_state_survives_an_in_flight_active_report() {
     registry.guardians.push(child);
     let preparation = PreparationId::new([1; 16]);
     assert_eq!(
-        registry.request_stop(preparation).unwrap().tree,
+        registry
+            .request_stop(preparation, ManagedKinds::SUPPORTED)
+            .unwrap()
+            .tree,
         Tree::Stopping
     );
 

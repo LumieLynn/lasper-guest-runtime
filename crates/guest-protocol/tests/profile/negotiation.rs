@@ -8,7 +8,6 @@ fn artifact_metadata_aggregates_the_same_profiles_for_every_field() {
     let profiles = [
         ProtocolProfile {
             version: ProtocolVersion { major: 1, minor: 1 },
-            features: FeatureSet::EXECUTION_TIMEOUT,
             capacities: ProfileCapacities {
                 max_control_frame_bytes: 64 * 1024,
                 ..*base.capacities()
@@ -16,7 +15,6 @@ fn artifact_metadata_aggregates_the_same_profiles_for_every_field() {
             ..base
         },
         ProtocolProfile {
-            features: FeatureSet::WORKER_PIDFD,
             capacities: ProfileCapacities {
                 max_control_frame_bytes: 2 * 1024 * 1024,
                 ..*base.capacities()
@@ -27,10 +25,7 @@ fn artifact_metadata_aggregates_the_same_profiles_for_every_field() {
     let identity = crate::RuntimeIdentity::from_profiles(crate::Architecture::Aarch64, &profiles);
     assert_eq!(identity.build_protocol_version, profiles[0].version());
     assert_eq!(identity.compiled_max_control_frame_bytes, 2 * 1024 * 1024);
-    assert_eq!(
-        identity.compiled_features,
-        FeatureSet::WORKER_PIDFD.union(FeatureSet::EXECUTION_TIMEOUT)
-    );
+    assert_eq!(identity.compiled_features, FeatureSet::SUPPORTED);
     assert_eq!(
         crate::RuntimeIdentity::decode(&identity.encode()),
         Ok(identity)
@@ -334,7 +329,6 @@ fn manifest_drives_the_serialized_offers_and_selected_profile() {
             version: ProtocolVersion { major: 7, minor: 5 },
             capacities: V1_0_CAPACITIES,
             messages: &[],
-            features: FeatureSet::WORKER_PIDFD.union(FeatureSet::EXECUTION_TIMEOUT),
             required_features: FeatureSet::WORKER_PIDFD,
             identity_schema: IdentitySchemaId::IdentityV1,
             required_behaviors: &[],
@@ -343,7 +337,6 @@ fn manifest_drives_the_serialized_offers_and_selected_profile() {
             version: ProtocolVersion { major: 7, minor: 4 },
             capacities: V1_0_CAPACITIES,
             messages: &[],
-            features: FeatureSet::WORKER_PIDFD,
             required_features: FeatureSet::WORKER_PIDFD,
             identity_schema: IdentitySchemaId::IdentityV1,
             required_behaviors: &[],
@@ -358,7 +351,7 @@ fn manifest_drives_the_serialized_offers_and_selected_profile() {
             max_minor: 5
         }
     );
-    assert_eq!(offer.supported_features, FIXTURES[0].features());
+    assert_eq!(offer.supported_features, FeatureSet::SUPPORTED);
     assert_eq!(offer.limits, ControlLimits::new(8192, 3).unwrap());
     let request = HelloRequest::from_offer(offer, FeatureSet::EXECUTION_TIMEOUT).unwrap();
     let mut bytes = [0; crate::HELLO_PAYLOAD_BUFFER_BYTES];
@@ -390,7 +383,6 @@ fn selection_requires_the_highest_common_minor_to_be_registered() {
             version: ProtocolVersion { major: 1, minor: 0 },
             capacities: V1_0_CAPACITIES,
             messages: &[],
-            features: FeatureSet::WORKER_PIDFD,
             required_features: FeatureSet::WORKER_PIDFD,
             identity_schema: IdentitySchemaId::IdentityV1,
             required_behaviors: &[],
@@ -399,7 +391,6 @@ fn selection_requires_the_highest_common_minor_to_be_registered() {
             version: ProtocolVersion { major: 1, minor: 2 },
             capacities: V1_0_CAPACITIES,
             messages: &[],
-            features: FeatureSet::WORKER_PIDFD,
             required_features: FeatureSet::WORKER_PIDFD,
             identity_schema: IdentitySchemaId::IdentityV1,
             required_behaviors: &[],

@@ -21,6 +21,63 @@ use tokio::time::Instant;
 mod target;
 
 #[tokio::test]
+async fn management_negotiates_before_submitting_stop_even_on_legacy_brokers() {
+    use lasper_guest_protocol::{endpoint::MANAGEMENT_SOCKET_NAME_STR, managed::*, PreparationId};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join(MANAGEMENT_SOCKET_NAME_STR);
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let client = GuestClient::new(
+        target::current_target().await,
+        ClientOptions {
+            endpoint: directory
+                .path()
+                .join("broker.sock")
+                .to_str()
+                .unwrap()
+                .into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = ExecutionId {
+        broker: BrokerId::new([1; 16]),
+        preparation: PreparationId::new([2; 16]),
+    };
+    for legacy in [true, false] {
+        let broker = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = [0; REQUEST_BYTES];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(
+                Request::decode(bytes),
+                Some(Request::AdvertiseKinds(ManagedKinds::SUPPORTED))
+            );
+            if legacy {
+                drop(stream);
+                stream = listener.accept().await.unwrap().0;
+            } else {
+                stream.write_all(&[KINDS_ACCEPTED]).await.unwrap();
+            }
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(Request::decode(bytes), Some(Request::Stop(id)));
+            stream
+                .write_all(&response_header(id.broker, 0))
+                .await
+                .unwrap();
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (result, ()) = tokio::time::timeout_at(deadline, async {
+            tokio::join!(client.stop_execution(id, deadline), broker)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn client_rejects_invalid_paths_and_unrepresentable_budgets() {
     let target = target::current_target().await;
     for endpoint in ["relative", "/a/../b", "/./broker", "/broker\0", "/broker\n"] {
@@ -75,11 +132,7 @@ fn registered_prepare_fields_fit_the_profile_frame_even_with_maximum_json_expans
 #[tokio::test]
 async fn required_features_are_checked_against_the_build_manifest() {
     let target = target::current_target().await;
-    let supported = lasper_guest_protocol::protocol_profiles()
-        .iter()
-        .fold(FeatureSet::EMPTY, |features, profile| {
-            features.union(profile.features())
-        });
+    let supported = FeatureSet::SUPPORTED;
     GuestClient::new(
         target.clone(),
         ClientOptions {

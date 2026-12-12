@@ -1,5 +1,7 @@
 //! Requests and responses for the broker's session management endpoint.
 //!
+//! Clients may first advertise the status kinds they understand. After the
+//! acknowledgement, send one ordinary request on the same connection.
 //! A response starts with a broker ID and a status count. Inspect appends
 //! command details when its single status describes a detached command.
 
@@ -15,6 +17,7 @@ const COMMAND_INSPECTION_PREFIX_BYTES: usize = STATUS_BYTES + COMMAND_PREVIEW_HE
 pub const INSPECTION_MAX_BYTES: usize =
     COMMAND_INSPECTION_PREFIX_BYTES + COMMAND_PREVIEW_BYTES + EXECUTION_TIMEOUT_BYTES;
 const MAGIC: [u8; 4] = *b"LGS3";
+pub const KINDS_ACCEPTED: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExecutionId {
@@ -72,6 +75,7 @@ pub enum Request {
     List,
     Inspect(ExecutionId),
     Stop(ExecutionId),
+    AdvertiseKinds(ManagedKinds),
 }
 
 impl Request {
@@ -80,6 +84,11 @@ impl Request {
         bytes[..4].copy_from_slice(&MAGIC);
         let (operation, id) = match self {
             Self::List => return bytes,
+            Self::AdvertiseKinds(kinds) => {
+                bytes[4] = 3;
+                bytes[5..].copy_from_slice(&kinds.0);
+                return bytes;
+            }
             Self::Inspect(id) => (1, id),
             Self::Stop(id) => (2, id),
         };
@@ -101,6 +110,9 @@ impl Request {
             0 if bytes[5..].iter().all(|&byte| byte == 0) => Some(Self::List),
             1 => Some(Self::Inspect(id)),
             2 => Some(Self::Stop(id)),
+            3 => Some(Self::AdvertiseKinds(ManagedKinds(
+                bytes[5..].try_into().ok()?,
+            ))),
             _ => None,
         }
     }
@@ -135,10 +147,35 @@ pub struct Status {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum ManagedKind {
-    DetachedCommand,
-    LoginSession,
-    ShellSession,
+    DetachedCommand = 0,
+    LoginSession = 1,
+    ShellSession = 2,
+}
+
+/// One bit per wire kind. Unknown bits do not affect known records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagedKinds([u8; 32]);
+
+impl ManagedKinds {
+    pub const EMPTY: Self = Self([0; 32]);
+    /// Original LGS3 clients reject a whole list on an unknown status kind.
+    pub const LEGACY: Self = Self::EMPTY
+        .with(ManagedKind::DetachedCommand)
+        .with(ManagedKind::LoginSession);
+    pub const SUPPORTED: Self = Self::LEGACY.with(ManagedKind::ShellSession);
+
+    pub const fn with(mut self, kind: ManagedKind) -> Self {
+        let code = kind as usize;
+        self.0[code / 8] |= 1 << (code % 8);
+        self
+    }
+
+    pub const fn contains(self, kind: ManagedKind) -> bool {
+        let code = kind as usize;
+        self.0[code / 8] & (1 << (code % 8)) != 0
+    }
 }
 
 /// The execution timeout state exposed by a managed execution inspection.
@@ -442,11 +479,7 @@ impl Status {
             Some(ExitReason::ExecutionTimedOut) => 15,
             Some(ExitReason::LaunchFailed) => 16,
         };
-        bytes[25] = match self.kind {
-            ManagedKind::DetachedCommand => 0,
-            ManagedKind::LoginSession => 1,
-            ManagedKind::ShellSession => 2,
-        };
+        bytes[25] = self.kind as u8;
         bytes
     }
 

@@ -92,6 +92,11 @@ pub(super) fn manage(root: &Path, broker: BrokerId, request: Request) -> (UnixSt
         root,
         lasper_guest_protocol::endpoint::MANAGEMENT_SOCKET_NAME_STR,
     );
+    let offer = Request::AdvertiseKinds(managed::ManagedKinds::SUPPORTED);
+    stream.write_all(&offer.encode()).unwrap();
+    let mut ack = [0];
+    stream.read_exact(&mut ack).unwrap();
+    assert_eq!(ack, [managed::KINDS_ACCEPTED]);
     stream.write_all(&request.encode()).unwrap();
     let mut bytes = [0; managed::RESPONSE_HEADER_BYTES];
     stream.read_exact(&mut bytes).unwrap();

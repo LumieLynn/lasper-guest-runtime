@@ -109,7 +109,11 @@ fn check_session_envelope(
 
 fn codec(profile: &ProtocolProfile) -> NegotiatedProtocol {
     let profile = std::boxed::Box::leak(std::boxed::Box::new(*profile));
-    NegotiatedProtocol::fixture(profile, profile.features(), ControlLimits::CURRENT)
+    NegotiatedProtocol::fixture(
+        profile,
+        crate::FeatureSet::SUPPORTED,
+        ControlLimits::CURRENT,
+    )
 }
 
 #[test]

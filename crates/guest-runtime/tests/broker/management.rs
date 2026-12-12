@@ -10,6 +10,34 @@ use std::{
 };
 
 #[test]
+fn management_accepts_one_kind_advertisement_before_the_request() {
+    let broker = BrokerId::new([1; 16]);
+    let mut registry = Registry::new();
+    let offer = Request::AdvertiseKinds(ManagedKinds::SUPPORTED);
+    for next in [Request::List, offer] {
+        let (socket, mut client) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let socket = Descriptor::adopt(socket.into_raw_fd() as isize).unwrap();
+        let mut connection = Connection::new(socket, 0);
+        client.write_all(&offer.encode()).unwrap();
+        assert!(connection.advance(broker, &mut registry));
+        let mut ack = [0];
+        client.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, [KINDS_ACCEPTED]);
+        client.write_all(&next.encode()).unwrap();
+        assert!(!connection.advance(broker, &mut registry));
+        drop(connection);
+        let mut header = [0; RESPONSE_HEADER_BYTES];
+        if next == Request::List {
+            client.read_exact(&mut header).unwrap();
+            assert_eq!(managed::decode_response_header(header), Some((broker, 0)));
+        } else {
+            assert_eq!(client.read(&mut header).unwrap(), 0);
+        }
+    }
+}
+
+#[test]
 fn fragmented_request_is_read_before_sending_the_response() {
     let (socket, mut client) = UnixStream::pair().unwrap();
     socket.set_nonblocking(true).unwrap();
@@ -93,7 +121,7 @@ fn inspect_response_includes_timeout_after_command_preview() {
 #[test]
 fn list_response_contains_only_status_records() {
     let broker = BrokerId::new([1; 16]);
-    let response = Response::list(broker, &Registry::new()).unwrap();
+    let response = Response::list(broker, &Registry::new(), ManagedKinds::SUPPORTED).unwrap();
 
     assert_eq!(response.bytes().len(), RESPONSE_HEADER_BYTES);
     assert_eq!(

@@ -41,9 +41,9 @@ pub use identity::{
 };
 pub use json::PayloadCodecError;
 pub use profile::{
-    protocol_profile, protocol_profiles, Direction, FeatureDefinition, FeatureField,
-    IdentitySchemaId, MessageSchema, ProfileCapacities, ProtocolProfile, RequiredBehavior,
-    SchemaId, BUILD_CAPACITIES, BUILD_MERGED_ENVIRONMENT_BYTES, FEATURE_MANIFEST, V1_0_CAPACITIES,
+    protocol_profile, protocol_profiles, Direction, FeatureField, IdentitySchemaId, MessageSchema,
+    ProfileCapacities, ProtocolProfile, RequiredBehavior, SchemaId, BUILD_CAPACITIES,
+    BUILD_MERGED_ENVIRONMENT_BYTES, V1_0_CAPACITIES,
 };
 pub use session::{
     CleanupStatus, CommandArgv, ControlReplyFrame, ControlReplyStatus, EnvironmentEntry,

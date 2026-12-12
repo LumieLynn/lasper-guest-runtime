@@ -159,6 +159,47 @@ fn shell_prepare_requires_its_own_features_for_command_and_environment() {
 }
 
 #[test]
+fn extension_features_can_combine_multiple_optional_base_capabilities() {
+    const COMBINED: FeatureSet = FeatureSet::MANAGED_EXECUTION.union(FeatureSet::EXECUTION_TIMEOUT);
+    let definition = ExtensionDefinition {
+        features: &[
+            ExtensionFeature {
+                feature: COMMAND_CORE,
+                requires_base: FeatureSet::EMPTY,
+            },
+            ExtensionFeature {
+                feature: COMMAND_TIMED,
+                requires_base: COMBINED,
+            },
+        ],
+        ..COMMAND_EXTENSION
+    };
+    let common = definition.defined_features();
+    for base in [
+        FeatureSet::EMPTY,
+        FeatureSet::MANAGED_EXECUTION,
+        FeatureSet::EXECUTION_TIMEOUT,
+    ] {
+        let Selection::Selected(selection) =
+            definition.select_features(base, common, ExtensionFeatures::EMPTY)
+        else {
+            panic!("independent core must remain available");
+        };
+        assert_eq!(selection.features(), COMMAND_CORE);
+        assert_eq!(
+            definition.select_features(base, common, COMMAND_TIMED),
+            Selection::Unavailable(ExtensionUnavailable::MissingDependencies)
+        );
+    }
+    let Selection::Selected(selection) =
+        definition.select_features(COMBINED, common, COMMAND_TIMED)
+    else {
+        panic!("both dependencies are available");
+    };
+    assert_eq!(selection.features(), common);
+}
+
+#[test]
 fn missing_base_dependencies_exclude_only_the_features_that_need_them() {
     let common = COMMAND_EXTENSION.defined_features();
     let selected = |features| {
