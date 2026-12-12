@@ -20,6 +20,8 @@ mod memory;
 mod prepare;
 mod process;
 mod reply;
+#[cfg(feature = "pam-shell")]
+mod shell;
 mod status;
 mod worker;
 

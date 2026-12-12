@@ -145,6 +145,7 @@ pub(crate) async fn read_inspection(
             }
         }
         InspectionDetails::LoginSession => ExecutionDetails::LoginSession,
+        InspectionDetails::ShellSession => ExecutionDetails::ShellSession,
     };
     Ok(Some(ExecutionInspection { summary, details }))
 }

@@ -90,6 +90,7 @@ impl ExecutionMemory {
                 .ok_or(EINVAL)
                 .and_then(|account| Arguments::account_shell(account, argv_storage)),
             GuestProcess::ManagedLogin => Ok(Arguments::login()),
+            GuestProcess::ManagedShell | GuestProcess::ManagedShellCommand(_) => Err(EINVAL),
             GuestProcess::Command(command) => Arguments::command(command, argv_storage),
         }
         .map_err(|errno| WorkerFailure::new(WorkerStage::Exec, errno))?;

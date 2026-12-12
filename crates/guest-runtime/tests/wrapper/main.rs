@@ -8,6 +8,8 @@ mod client;
 #[path = "../broker/fixture.rs"]
 mod fixture;
 mod login;
+mod managed_terminal;
+mod pam_shell;
 #[path = "../support/control.rs"]
 mod wire;
 
@@ -42,6 +44,8 @@ fn main() {
             .unwrap();
         std::process::exit(status.code().unwrap_or(1));
     }
+    let pam_shell = args.iter().any(|arg| arg == "--pam-shell");
+    let privileged = args.iter().any(|arg| arg == "--privileged");
     let Some(binary) = args
         .windows(2)
         .find(|args| args[0] == "--binary")
@@ -54,9 +58,24 @@ fn main() {
             .unwrap()
         })
     else {
+        if pam_shell {
+            eprintln!("guest wrapper: --pam-shell requires --binary PATH");
+            std::process::exit(64);
+        }
         println!("guest wrapper: run --test wrapper -- --binary PATH (requires unprivileged user/mount namespaces)");
         return;
     };
+    if pam_shell {
+        if !privileged {
+            eprintln!(
+                "guest wrapper: --pam-shell requires --sudo to test a non-root guest account"
+            );
+            std::process::exit(64);
+        }
+        println!("guest wrapper: PAM shell (PID 1)");
+        scenario(binary.to_str().unwrap(), "pam-shell", privileged);
+        return;
+    }
     let mut cases = vec![
         "payload",
         "existing-parents",
@@ -71,7 +90,6 @@ fn main() {
     if args.iter().any(|arg| arg == "--pid1") {
         cases.push("init");
     }
-    let privileged = args.iter().any(|arg| arg == "--privileged");
     for case in &cases {
         println!("guest wrapper: {case}");
         scenario(binary.to_str().unwrap(), case, privileged);
@@ -82,14 +100,22 @@ fn main() {
     );
 }
 
+fn boots_init(case: &str) -> bool {
+    matches!(case, "init" | "pam-shell")
+}
+
 fn driver(binary: &str, case: &str, privileged: bool) -> ! {
-    fixture::initialize_guest_binary_as(binary, privileged);
+    fixture::initialize_guest_binary_as(binary, privileged, |root| {
+        if case == "pam-shell" {
+            pam_shell::install(root);
+        }
+    });
     let directory = std::path::Path::new(
         lasper_guest_runtime::paths::RUNTIME_DIRECTORY
             .to_str()
             .unwrap(),
     );
-    if case == "init" {
+    if boots_init(case) {
         assert_eq!(
             unsafe { libc::unshare(libc::CLONE_NEWPID) },
             0,
@@ -159,11 +185,13 @@ fn driver(binary: &str, case: &str, privileged: bool) -> ! {
             fs::write("/bin/bad-payload", b"invalid ELF\n").unwrap();
             fs::set_permissions("/bin/bad-payload", fs::Permissions::from_mode(0o755)).unwrap();
         }
-        "init" => {
+        "init" | "pam-shell" => {
             fs::create_dir_all("/lib/systemd").unwrap();
             fs::create_dir_all("/sbin").unwrap();
             fs::hard_link("/bin/guest-exec", "/lib/systemd/systemd").unwrap();
-            login::install();
+            if case == "init" {
+                login::install();
+            }
             // Use the fixture shell as an init interpreter. --help must reach
             // this script rather than be consumed by the runtime CLI parser.
             fs::write(
@@ -237,10 +265,12 @@ fn scenario(binary: &str, case: &str, privileged: bool) {
     drop(inherited_writer);
     let driver_pid = child.id();
     let root = PathBuf::from(format!("/tmp/lasper-account-test-{driver_pid}"));
-    let succeeds = matches!(
-        case,
-        "payload" | "existing-parents" | "existing-directory" | "parent-symlink" | "init"
-    );
+    let booted = boots_init(case);
+    let succeeds = booted
+        || matches!(
+            case,
+            "payload" | "existing-parents" | "existing-directory" | "parent-symlink"
+        );
     if succeeds {
         let stdout = child.stdout.as_mut().unwrap();
         let mut ready = libc::pollfd {
@@ -260,7 +290,7 @@ fn scenario(binary: &str, case: &str, privileged: bool) {
                 break;
             }
         }
-        if case != "init" {
+        if !booted {
             assert_eq!(
                 line,
                 format!("PAYLOAD:{driver_pid}:unchanged:/home/alice:0027\n")
@@ -297,9 +327,13 @@ fn scenario(binary: &str, case: &str, privileged: bool) {
             inherited_reader.read_to_string(&mut inherited).unwrap();
             assert_eq!(inherited, "FD:0000000000000200");
         }
-        if case == "init" {
-            login::managed_lifecycle(&root);
-            login::detached_terminal(&root);
+        match case {
+            "init" => {
+                login::managed_lifecycle(&root);
+                login::detached_terminal(&root);
+            }
+            "pam-shell" => pam_shell::exercise(&root),
+            _ => {}
         }
         child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
     }
@@ -342,7 +376,7 @@ fn scenario(binary: &str, case: &str, privileged: bool) {
         }
         _ => {}
     }
-    if case != "init" {
+    if !booted {
         // In a non-PID1 wrapper the broker watches the pinned payload, exits on
         // its death, and unlinks its own socket. Wait for that independent exit.
         let socket = if case == "parent-symlink" {

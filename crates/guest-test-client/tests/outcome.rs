@@ -69,37 +69,14 @@ fn command_signals_are_preserved() {
 }
 
 #[test]
-fn login_status_distinguishes_logout_from_supervisor_stop_and_exec_failure() {
-    let launcher = LoginLauncherExit {
-        status: ExitStatus::Exited(7),
-        execution: ExecutionStatus::Started,
-        reason: ExitReason::WorkerExited,
-        failure: None,
-    };
-    assert_eq!(login_status(launcher).unwrap(), 7);
-
-    let stopped = LoginLauncherExit {
-        status: ExitStatus::Signaled(15),
-        reason: ExitReason::SupervisorStopped,
-        ..launcher
-    };
-    let error = login_status(stopped).unwrap_err();
+fn terminal_status_distinguishes_logout_from_supervisor_stop_and_exec_failure() {
+    let launcher = completed(ExitReason::WorkerExited, ExitStatus::Exited(7));
+    assert_eq!(terminal_status(launcher).unwrap(), 7);
+    let stopped = completed(ExitReason::SupervisorStopped, ExitStatus::Signaled(15));
+    let error = terminal_status(stopped).unwrap_err();
     assert_eq!(error_status(&error), 125);
     assert!(error.to_string().contains("SupervisorStopped"));
 
-    let failed = LoginLauncherExit {
-        execution: ExecutionStatus::Failed {
-            errno: libc::ENOENT,
-        },
-        reason: ExitReason::ExecFailed,
-        ..launcher
-    };
-    assert_eq!(error_status(&login_status(failed).unwrap_err()), 127);
-}
-
-#[test]
-fn reported_login_start_failures_use_the_same_exit_codes_as_relay_failures() {
-    let id = "12".repeat(32).parse().unwrap();
     for (errno, code) in [
         (libc::ENOENT, 127),
         (libc::ENOTDIR, 127),
@@ -112,12 +89,12 @@ fn reported_login_start_failures_use_the_same_exit_codes_as_relay_failures() {
             ExitReason::ExecFailed,
         )
         .unwrap();
-        let error = LoginStartError::LaunchFailed { id, report }.into();
+        let error = terminal_status(report).unwrap_err();
         assert_eq!(error_status(&error), code);
     }
 
     let report = completed(ExitReason::LeaseExpired, ExitStatus::Signaled(15));
-    let error = LoginStartError::LaunchFailed { id, report }.into();
+    let error = terminal_status(report).unwrap_err();
     assert_eq!(error_status(&error), 125);
 }
 

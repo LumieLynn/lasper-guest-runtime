@@ -39,7 +39,7 @@ pub enum ExitStatus {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CleanupStatus {
     InProgress,
-    /// The login launcher exited while its descendants remain managed.
+    /// The primary process exited while its descendants remain managed.
     Draining,
     Pending {
         errno: Option<i32>,
@@ -62,6 +62,7 @@ pub enum ExitReason {
     WorkerExitedBeforeStart,
     WorkerExited,
     ExecFailed,
+    LaunchFailed,
     StartOutcomeUnknown,
     SupervisorStopped,
     ExecutionTimedOut,
@@ -99,7 +100,9 @@ impl ExitReport {
                     ExecutionStatus::Started | ExecutionStatus::Unknown
                 ) && exit.is_some()
             }
-            ExitReason::ExecFailed => matches!(execution, ExecutionStatus::Failed { .. }),
+            ExitReason::ExecFailed | ExitReason::LaunchFailed => {
+                matches!(execution, ExecutionStatus::Failed { .. })
+            }
             ExitReason::StartOutcomeUnknown => execution == ExecutionStatus::Unknown,
             _ => true,
         };
@@ -108,7 +111,6 @@ impl ExitReport {
             || matches!(cleanup, CleanupStatus::Pending { errno: Some(errno) } if !(1..=4095).contains(&errno))
             || matches!(execution, ExecutionStatus::Starting)
                 && (exit.is_some() || cleanup == CleanupStatus::Complete)
-            || cleanup == CleanupStatus::Complete && exit.is_none()
             || cleanup == CleanupStatus::Draining
                 && (reason != ExitReason::WorkerExited || execution != ExecutionStatus::Started)
             || !reason_matches_observation
@@ -135,6 +137,13 @@ impl ExitReport {
                 ExitReason::WorkerPreparationFailed => failure.stage() != GuestFailureStage::Exec,
                 ExitReason::ExecFailed => {
                     failure.stage() == GuestFailureStage::Exec
+                        && self.execution
+                            == ExecutionStatus::Failed {
+                                errno: failure.errno(),
+                            }
+                }
+                ExitReason::LaunchFailed => {
+                    failure.stage() != GuestFailureStage::Exec
                         && self.execution
                             == ExecutionStatus::Failed {
                                 errno: failure.errno(),
@@ -214,11 +223,11 @@ impl ExitFrame {
         preparation_id: PreparationId,
         report: ExitReport,
     ) -> Result<Self, SessionPayloadError> {
-        if report.cleanup() == CleanupStatus::Draining
-            && !matches!(
-                request.request().process(),
-                crate::GuestProcess::ManagedLogin
-            )
+        if report.cleanup() == CleanupStatus::Draining && !request.request().has_managed_terminal()
+            || report.cleanup() == CleanupStatus::Complete
+                && report.exit().is_none()
+                && !request.request().is_managed_shell()
+            || report.reason() == ExitReason::LaunchFailed && !request.request().is_managed_shell()
         {
             return Err(SessionPayloadError::InvalidResponse);
         }

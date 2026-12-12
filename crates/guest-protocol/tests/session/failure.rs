@@ -21,6 +21,8 @@ fn failure_stage_numbers_are_fixed_in_both_directions() {
         (GuestFailureStage::TerminalOwnership, 16),
         (GuestFailureStage::Environment, 17),
         (GuestFailureStage::Memory, 18),
+        (GuestFailureStage::ShellExecutor, 19),
+        (GuestFailureStage::Pam, 20),
     ];
     for (stage, number) in cases {
         assert_eq!(stage as u32, number);
@@ -30,7 +32,7 @@ fn failure_stage_numbers_are_fixed_in_both_directions() {
 
 #[test]
 fn failure_stage_rejects_reserved_and_unknown_numbers() {
-    for number in [0, 19, 0x1_0001, u32::MAX] {
+    for number in [0, 21, 0x1_0001, u32::MAX] {
         assert_eq!(
             GuestFailureStage::try_from(number),
             Err(SessionPayloadError::InvalidResponse)

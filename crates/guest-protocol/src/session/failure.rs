@@ -26,6 +26,8 @@ pub enum GuestFailureStage {
     TerminalOwnership = 16,
     Environment = 17,
     Memory = 18,
+    ShellExecutor = 19,
+    Pam = 20,
 }
 
 impl TryFrom<u32> for GuestFailureStage {
@@ -51,6 +53,8 @@ impl TryFrom<u32> for GuestFailureStage {
             16 => Ok(Self::TerminalOwnership),
             17 => Ok(Self::Environment),
             18 => Ok(Self::Memory),
+            19 => Ok(Self::ShellExecutor),
+            20 => Ok(Self::Pam),
             _ => Err(SessionPayloadError::InvalidResponse),
         }
     }

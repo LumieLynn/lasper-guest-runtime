@@ -32,6 +32,7 @@ pub enum CleanupReason {
     WorkerExitedBeforeStart,
     WorkerExited,
     ExecFailed { errno: i32 },
+    LaunchFailed,
     StartOutcomeUnknown,
     SupervisorStopped,
     ExecutionTimedOut,

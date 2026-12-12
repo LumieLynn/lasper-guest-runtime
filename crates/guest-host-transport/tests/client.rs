@@ -1,10 +1,10 @@
 use lasper_guest_host_transport::{
     ClientOptions, DetachedProcessSpec, ExtensionUnavailable as ApiUnavailable, GuestClient,
-    LoginPrepareError, LoginSpec, LoginTerminal, PrepareCapacityError, PrepareError, ProcessSpec,
-    Program, SessionPhase, StartOptions, StartSubmission, Stdio, TerminalSize,
+    LoginSpec, LoginTerminal, ManagedTerminalPrepareError, PrepareCapacityError, PrepareError,
+    ProcessSpec, Program, SessionPhase, StartOptions, StartSubmission, Stdio, TerminalSize,
 };
 use lasper_guest_protocol::extension::login::FeatureSet as LoginFeatures;
-use lasper_guest_protocol::extension::{login, ExtensionRequest, Selection, REQUEST_BYTES};
+use lasper_guest_protocol::extension::{ExtensionRequest, Selection, REQUEST_BYTES};
 use lasper_guest_protocol::{
     BrokerId, ControlFrameHeader, ControlLimits, ExecutionKind, FeatureSet, GuestProcess,
     HelloOffer, HelloRequest, HelloResponse, MessageKind, PrepareRequest, ProcessEnvironment,
@@ -261,6 +261,17 @@ async fn prepare_declares_the_capabilities_of_a_timed_detached_start_in_hello() 
 
 #[tokio::test]
 async fn prepare_login_negotiates_terminal_environment_and_retains_unavailability() {
+    exercise_managed_terminal(false).await;
+}
+
+#[tokio::test]
+async fn prepare_shell_negotiates_environment_and_retains_unavailability() {
+    exercise_managed_terminal(true).await;
+}
+
+async fn exercise_managed_terminal(shell: bool) {
+    use lasper_guest_host_transport::{ShellProgram, ShellSpec};
+    use lasper_guest_protocol::extension::shell::FeatureSet as ShellFeatures;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     for (term, expected) in [
@@ -281,23 +292,61 @@ async fn prepare_login_negotiates_terminal_environment_and_retains_unavailabilit
             },
         )
         .unwrap();
-        let required = if term.is_some() {
-            LoginFeatures::MANAGED_LIFETIME.union(LoginFeatures::TERMINAL_ENVIRONMENT)
+        let (id, base, lifetime, with_environment) = if shell {
+            let base = ShellFeatures::MANAGED_LIFETIME;
+            (
+                lasper_guest_protocol::extension::shell::DEFINITION.id(),
+                base.capabilities(),
+                base.into_wire(),
+                base.union(ShellFeatures::ENVIRONMENT).into_wire(),
+            )
         } else {
-            LoginFeatures::MANAGED_LIFETIME
-        }
-        .into_wire();
+            let base = LoginFeatures::MANAGED_LIFETIME;
+            (
+                lasper_guest_protocol::extension::login::DEFINITION.id(),
+                base.capabilities(),
+                base.into_wire(),
+                base.union(LoginFeatures::TERMINAL_ENVIRONMENT).into_wire(),
+            )
+        };
+        let required = if term.is_some() {
+            with_environment
+        } else {
+            lifetime
+        };
         let deadline = Instant::now() + Duration::from_secs(3);
-        let prepare = client.prepare_login(
-            LoginSpec {
-                size: TerminalSize::new(80, 24).unwrap(),
-                terminal: LoginTerminal {
-                    term: term.map(str::to_owned),
-                    ..Default::default()
-                },
-            },
-            deadline,
-        );
+        let size = TerminalSize::new(80, 24).unwrap();
+        let prepare = async {
+            if shell {
+                client
+                    .prepare_shell(
+                        ShellSpec {
+                            user: "alice".into(),
+                            size,
+                            program: ShellProgram::AccountShell,
+                            environment: term
+                                .into_iter()
+                                .map(|value| ("TERM".into(), value.to_owned()))
+                                .collect(),
+                        },
+                        deadline,
+                    )
+                    .await
+            } else {
+                client
+                    .prepare_login(
+                        LoginSpec {
+                            size,
+                            terminal: LoginTerminal {
+                                term: term.map(str::to_owned),
+                                ..Default::default()
+                            },
+                        },
+                        deadline,
+                    )
+                    .await
+            }
+        };
         let guest = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut header = [0; CONTROL_FRAME_HEADER_BYTES];
@@ -345,11 +394,10 @@ async fn prepare_login_negotiates_terminal_environment_and_retains_unavailabilit
                 hello_header.request_id(),
             )
             .unwrap();
-            assert_eq!(request.id(), login::DEFINITION.id());
+            assert_eq!(request.id(), id);
             assert!(request.offer().supported().contains(required));
             assert_eq!(request.offer().required(), required);
-            let offered = (expected != Some(ApiUnavailable::Disabled))
-                .then_some(LoginFeatures::MANAGED_LIFETIME.capabilities());
+            let offered = (expected != Some(ApiUnavailable::Disabled)).then_some(base);
             let (selection, response, payload) =
                 request.encode_selection(protocol, offered).unwrap();
             stream.write_all(&response.encode()).await.unwrap();
@@ -365,10 +413,8 @@ async fn prepare_login_negotiates_terminal_environment_and_retains_unavailabilit
                 let Selection::Selected(selected) = selection else {
                     panic!("{selection:?}");
                 };
-                assert_eq!(
-                    LoginFeatures::selected(selected),
-                    Some(LoginFeatures::MANAGED_LIFETIME)
-                );
+                assert_eq!(selected.id(), id);
+                assert_eq!(selected.features(), lifetime);
                 stream.read_exact(&mut header).await.unwrap();
                 let prepare = ControlFrameHeader::decode(&header).unwrap();
                 assert_eq!(prepare.kind(), MessageKind::PrepareRequest);
@@ -383,10 +429,13 @@ async fn prepare_login_negotiates_terminal_environment_and_retains_unavailabilit
                 .unwrap();
         if let Some(expected) = expected {
             assert!(
-                matches!(result, Err(LoginPrepareError::Unavailable(reason)) if reason == expected)
+                matches!(result, Err(ManagedTerminalPrepareError::Unavailable(reason)) if reason == expected)
             );
         } else {
-            assert!(matches!(result, Err(LoginPrepareError::Prepare(_))));
+            assert!(matches!(
+                result,
+                Err(ManagedTerminalPrepareError::Prepare(_))
+            ));
         }
     }
 }

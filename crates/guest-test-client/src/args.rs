@@ -1,14 +1,15 @@
 use clap::{
     builder::NonEmptyStringValueParser, error::ErrorKind, CommandFactory, Parser, Subcommand,
 };
-use lasper_guest_host_transport::{ExecutionId, StartOptions};
+use lasper_guest_host_transport::{ExecutionId, ShellProgram, StartOptions};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "lasper-guest-test-client",
-    about = "Run commands, shells and interactive logins through a guest runtime",
+    about = "Run commands and open interactive sessions in a guest",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -20,9 +21,21 @@ struct Cli {
 enum Action {
     /// Run a command in the guest
     Exec(ExecOptions),
-    /// Open the selected guest account's login shell
-    Shell(AccountTarget),
-    /// Open a terminal and let the guest prompt for login
+    /// Open a shell as a guest user
+    #[command(
+        after_help = "The guest uses PAM to set up the session without a login prompt. You can disconnect without ending the session. If the guest does not offer PAM shell sessions, the shell runs without PAM and ends when you disconnect."
+    )]
+    Shell(ShellOptions),
+    /// Open a shell that ends when you disconnect
+    #[command(
+        name = "shell-attached",
+        after_help = "Run the account's configured shell directly, without PAM."
+    )]
+    AttachedShell(ShellTarget),
+    /// Log in with guest credentials
+    #[command(
+        after_help = "The guest's /bin/login prompts for your account and handles authentication. Disconnecting does not stop the session. To stop it, pass its execution ID to session stop."
+    )]
     Login(Target),
     /// List, inspect or stop managed executions
     Session {
@@ -50,8 +63,11 @@ pub(super) struct Target {
     /// Registered machine name on the host
     #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
     pub(super) machine: String,
-    /// Broker socket path inside the guest root
-    #[arg(long, value_name = "PATH", default_value = crate::paths::BROKER_SOCKET, value_parser = absolute_guest_path)]
+    /// Override the broker socket path inside the guest
+    #[arg(
+        long, value_name = "PATH", default_value = crate::paths::BROKER_SOCKET,
+        hide_default_value = true, value_parser = absolute_guest_path
+    )]
     pub(super) socket: String,
 }
 
@@ -59,8 +75,11 @@ pub(super) struct Target {
 struct AccountTarget {
     #[command(flatten)]
     target: Target,
-    /// Existing guest account to run as
-    #[arg(long, value_name = "USER", default_value = "root", value_parser = NonEmptyStringValueParser::new())]
+    /// Guest account to run as (root if omitted)
+    #[arg(
+        long, value_name = "USER", default_value = "root",
+        hide_default_value = true, value_parser = NonEmptyStringValueParser::new()
+    )]
     user: String,
 }
 
@@ -86,6 +105,32 @@ struct ExecOptions {
     command: Vec<String>,
 }
 
+#[derive(Debug, clap::Args)]
+struct ShellTarget {
+    #[command(flatten)]
+    account: AccountTarget,
+    /// Set an environment variable in the guest (repeatable)
+    #[arg(short = 'E', long, value_name = "NAME=VALUE", value_parser = environment_entry)]
+    env: Vec<(String, String)>,
+}
+
+#[derive(Debug, clap::Args)]
+struct ShellOptions {
+    #[command(flatten)]
+    target: ShellTarget,
+    /// Absolute guest program path and arguments; omit to use the account's shell
+    #[arg(last = true, num_args = 1.., value_name = "PROGRAM")]
+    command: Vec<String>,
+}
+
+fn environment_entry(value: &str) -> Result<(String, String), &'static str> {
+    let (name, value) = value.split_once('=').ok_or("expected NAME=VALUE")?;
+    if name.is_empty() {
+        return Err("expected an environment variable name");
+    }
+    Ok((name.into(), value.into()))
+}
+
 fn absolute_guest_path(value: &str) -> Result<String, &'static str> {
     if value.starts_with('/') {
         Ok(value.into())
@@ -103,6 +148,11 @@ pub struct Args {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Invocation {
     Process(Process),
+    Shell {
+        user: String,
+        program: ShellProgram,
+        environment: BTreeMap<String, String>,
+    },
     Login,
     Management(Management),
 }
@@ -113,6 +163,7 @@ pub(super) struct Process {
     pub(super) program: Program,
     pub(super) stdio: Stdio,
     pub(super) execution_timeout: Option<Duration>,
+    pub(super) environment: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -166,16 +217,48 @@ impl Args {
                         program: Program::Argv(options.command),
                         stdio,
                         execution_timeout: options.timeout.map(Duration::from_secs),
+                        environment: BTreeMap::new(),
                     }),
                 )
             }
-            Action::Shell(AccountTarget { target, user }) => (
+            Action::Shell(options) => {
+                let ShellTarget {
+                    account: AccountTarget { target, user },
+                    env,
+                } = options.target;
+                let mut command = options.command.into_iter();
+                let program = if let Some(executable) = command.next() {
+                    if !executable.starts_with('/') {
+                        return Err(Cli::command().error(
+                            ErrorKind::ValueValidation,
+                            "the guest executable must be an absolute path",
+                        ));
+                    }
+                    let argv = std::iter::once(executable.clone()).chain(command).collect();
+                    ShellProgram::Command { executable, argv }
+                } else {
+                    ShellProgram::AccountShell
+                };
+                (
+                    target,
+                    Invocation::Shell {
+                        user,
+                        program,
+                        environment: env.into_iter().collect(),
+                    },
+                )
+            }
+            Action::AttachedShell(ShellTarget {
+                account: AccountTarget { target, user },
+                env,
+            }) => (
                 target,
                 Invocation::Process(Process {
                     user,
                     program: Program::LoginShell,
                     stdio: Stdio::Terminal,
                     execution_timeout: None,
+                    environment: env.into_iter().collect(),
                 }),
             ),
             Action::Login(target) => (target, Invocation::Login),

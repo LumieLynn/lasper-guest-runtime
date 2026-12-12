@@ -1,5 +1,8 @@
 use super::*;
-use crate::{CleanupStatus, GuestFailureStage, StartSubmission};
+use crate::{
+    CleanupStatus, ExecutionStatus, ExitReason, ExitStatus, GuestFailure, GuestFailureStage,
+    StartSubmission,
+};
 use std::{future::Future, task::Poll};
 
 const ID: ExecutionId = ExecutionId {
@@ -24,12 +27,7 @@ fn start_preserves_a_lease_expiry_report_even_before_submission() {
             Some(report),
         ),
     ] {
-        let error = start_report(ID, outcome, observed).unwrap_err();
-        assert_eq!(error.id(), ID);
-        assert!(
-            matches!(error, LoginStartError::LaunchFailed { report: failed, .. }
-            if failed == report)
-        );
+        assert_eq!(start_report(ID, outcome, observed).unwrap(), Some(report));
     }
 }
 
@@ -48,10 +46,9 @@ fn start_preserves_exec_failure_details() {
         GuestFailure::new(GuestFailureStage::Exec, libc::ENOENT).unwrap(),
     ))
     .unwrap();
-    let error = start_report(ID, Ok(StartOutcome::Reported(report)), None).unwrap_err();
-    assert!(
-        matches!(error, LoginStartError::LaunchFailed { id: ID, report: failed }
-        if failed == report)
+    assert_eq!(
+        start_report(ID, Ok(StartOutcome::Reported(report)), None).unwrap(),
+        Some(report)
     );
 }
 
@@ -90,7 +87,7 @@ fn unconfirmed_start_keeps_the_id_and_the_available_evidence() {
     )
     .unwrap_err();
     assert!(
-        matches!(error, LoginStartError::Unconfirmed { id: ID, cause: observed }
+        matches!(error, ManagedTerminalStartError::Unconfirmed { id: ID, cause: observed }
         if Arc::ptr_eq(&observed, &cause))
     );
 
@@ -101,10 +98,9 @@ fn unconfirmed_start_keeps_the_id_and_the_available_evidence() {
         ExitReason::StartOutcomeUnknown,
     )
     .unwrap();
-    let error = start_report(ID, Ok(StartOutcome::Reported(report)), None).unwrap_err();
-    assert!(
-        matches!(error, LoginStartError::LaunchUnconfirmed { id: ID, report: observed }
-        if observed == report)
+    assert_eq!(
+        start_report(ID, Ok(StartOutcome::Reported(report)), None).unwrap(),
+        Some(report)
     );
 }
 
@@ -131,7 +127,7 @@ fn stopped(status: Option<ExitStatus>, cleanup: CleanupStatus) -> ExitReport {
 async fn stop_progress_waits_for_the_launcher_status() {
     let launcher_exit = LauncherExit::default();
     let (sender, receiver) = watch::channel(snapshot(stopped(None, CleanupStatus::InProgress)));
-    let mut wait = std::pin::pin!(wait_for_launcher(receiver, &launcher_exit));
+    let mut wait = std::pin::pin!(wait_for_primary(receiver, &launcher_exit));
     assert!(matches!(
         std::future::poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await,
         Poll::Pending
@@ -150,15 +146,7 @@ async fn stop_progress_waits_for_the_launcher_status() {
     let report = stopped(Some(status), cleanup);
     launcher_exit.record(report);
     sender.send(snapshot(report)).unwrap();
-    assert_eq!(
-        wait.await.unwrap(),
-        LoginLauncherExit {
-            status,
-            execution: ExecutionStatus::Started,
-            reason: ExitReason::SupervisorStopped,
-            failure: None,
-        }
-    );
+    assert_eq!(wait.await.unwrap(), report);
 }
 
 #[tokio::test]
@@ -184,9 +172,8 @@ async fn logout_survives_later_tree_reports_and_loss_of_observation() {
     });
     drop(sender);
 
-    let observed = wait_for_launcher(receiver, &launcher_exit).await.unwrap();
-    assert_eq!(observed.status, status);
-    assert_eq!(observed.reason, ExitReason::WorkerExited);
+    let observed = wait_for_primary(receiver, &launcher_exit).await.unwrap();
+    assert_eq!(observed, report);
 }
 
 #[tokio::test]
@@ -199,9 +186,39 @@ async fn wait_failure_preserves_the_last_guest_report_and_cause() {
         ..snapshot(report)
     });
 
-    let error = wait_for_launcher(receiver, &LauncherExit::default())
+    let error = wait_for_primary(receiver, &LauncherExit::default())
         .await
         .unwrap_err();
     assert_eq!(error.last_report, Some(report));
     assert!(Arc::ptr_eq(&error.cause, &cause));
+}
+
+#[tokio::test]
+async fn final_failure_without_a_wait_status_is_a_primary_result() {
+    let report = ExitReport::new(
+        ExecutionStatus::NotStarted,
+        None,
+        CleanupStatus::Complete,
+        ExitReason::LeaseExpired,
+    )
+    .unwrap();
+    let primary = LauncherExit::default();
+    primary.record(report);
+    let (_sender, receiver) = watch::channel(snapshot(report));
+    assert_eq!(wait_for_primary(receiver, &primary).await.unwrap(), report);
+}
+
+#[test]
+fn rejected_start_keeps_the_execution_id() {
+    let error = start_report(
+        ID,
+        Err(StartError::NotSubmitted(BrokerSessionError::DriverStopped)),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(error.id(), ID);
+    assert!(matches!(
+        error,
+        ManagedTerminalStartError::NotAccepted { .. }
+    ));
 }

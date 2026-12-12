@@ -11,6 +11,14 @@ use crate::transport::FrameReceiver;
 const LOGIN_FEATURES: login::FeatureSet =
     login::FeatureSet::MANAGED_LIFETIME.union(login::FeatureSet::TERMINAL_ENVIRONMENT);
 
+#[cfg(feature = "pam-shell")]
+const SHELL_FEATURES: lasper_guest_protocol::extension::shell::FeatureSet = {
+    use lasper_guest_protocol::extension::shell::FeatureSet;
+    FeatureSet::MANAGED_LIFETIME
+        .union(FeatureSet::COMMAND)
+        .union(FeatureSet::ENVIRONMENT)
+};
+
 pub(super) fn exchange(
     context: &GuardianContext,
     wire: &mut WireSessionState,
@@ -38,6 +46,10 @@ pub(super) fn exchange(
             .map_err(|_| GuardianError::InvalidStatus)?;
     let offered = match request.id() {
         ExtensionId::LOGIN_SESSION if context.booted() => Some(LOGIN_FEATURES.capabilities()),
+        #[cfg(feature = "pam-shell")]
+        ExtensionId::SHELL_SESSION if context.booted() && super::super::shell::available() => {
+            Some(SHELL_FEATURES.capabilities())
+        }
         _ => None,
     };
     let (selection, header, payload) = request

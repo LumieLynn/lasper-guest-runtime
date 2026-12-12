@@ -7,7 +7,7 @@ fn process(args: Args) -> (Target, Process) {
     let Args { target, invocation } = args;
     match invocation {
         Invocation::Process(process) => (target, process),
-        Invocation::Login | Invocation::Management(_) => panic!("expected process invocation"),
+        other => panic!("expected process invocation, got {other:?}"),
     }
 }
 
@@ -41,12 +41,96 @@ fn command_arguments_are_not_reparsed() {
 }
 
 #[test]
-fn account_shell_is_interactive_without_a_command() {
-    let (_, process) = process(parse(&["shell", "--machine", "demo", "--user", "alice"]).unwrap());
+fn attached_shell_is_interactive_without_a_command() {
+    let (_, process) =
+        process(parse(&["shell-attached", "--machine", "demo", "--user", "alice"]).unwrap());
     assert_eq!(process.program, Program::LoginShell);
     assert_eq!(process.stdio, Stdio::Terminal);
     assert_eq!(process.user, "alice");
     assert_eq!(process.execution_timeout, None);
+}
+
+#[test]
+fn attached_shell_passes_environment_to_the_process_request() {
+    let (_, process) = process(
+        parse(&[
+            "shell-attached",
+            "--machine",
+            "demo",
+            "--user",
+            "alice",
+            "-E",
+            "TERM=xterm",
+            "--env",
+            "MESSAGE=a=b",
+            "-E",
+            "TERM=vt100",
+            "-E",
+            "EMPTY=",
+        ])
+        .unwrap(),
+    );
+    let size = lasper_guest_host_transport::TerminalSize::new(80, 24).unwrap();
+    let spec = crate::attached_process_spec(process, Some(size)).unwrap();
+    assert_eq!(spec.user, "alice");
+    assert!(matches!(
+        spec.program,
+        lasper_guest_host_transport::Program::LoginShell
+    ));
+    assert!(
+        matches!(spec.stdio, lasper_guest_host_transport::Stdio::Terminal { size: actual } if actual == size)
+    );
+    assert_eq!(spec.environment["TERM"], "vt100");
+    assert_eq!(spec.environment["MESSAGE"], "a=b");
+    assert_eq!(spec.environment["EMPTY"], "");
+}
+
+#[test]
+fn shell_selects_the_account_shell_unless_a_command_is_given() {
+    let args = parse(&["shell", "--machine", "demo", "--user", "alice"]).unwrap();
+    assert_eq!(
+        args.invocation,
+        Invocation::Shell {
+            user: "alice".into(),
+            program: ShellProgram::AccountShell,
+            environment: BTreeMap::new(),
+        }
+    );
+}
+
+#[test]
+fn shell_keeps_guest_argv_separate_from_the_requested_environment() {
+    let args = parse(&[
+        "shell",
+        "--machine",
+        "demo",
+        "--user",
+        "alice",
+        "-E",
+        "TERM=xterm",
+        "--env",
+        "MESSAGE=a=b",
+        "-E",
+        "TERM=vt100",
+        "--",
+        "/bin/sh",
+        "--help",
+    ])
+    .unwrap();
+    assert_eq!(
+        args.invocation,
+        Invocation::Shell {
+            user: "alice".into(),
+            program: ShellProgram::Command {
+                executable: "/bin/sh".into(),
+                argv: vec!["/bin/sh".into(), "--help".into()],
+            },
+            environment: BTreeMap::from([
+                ("TERM".into(), "vt100".into()),
+                ("MESSAGE".into(), "a=b".into()),
+            ]),
+        }
+    );
 }
 
 #[test]
@@ -56,6 +140,7 @@ fn login_is_a_separate_invocation_without_a_guest_account_argument() {
     assert_eq!(args.target.machine, "demo");
     assert_eq!(args.target.socket, "/run/custom.sock");
     assert!(parse(&["login", "--machine", "demo", "--user", "alice"]).is_err());
+    assert!(parse(&["login", "--machine", "demo", "-E", "TERM=xterm"]).is_err());
     assert!(parse(&["login", "--machine", "demo", "--", "/bin/sh"]).is_err());
 }
 
@@ -130,7 +215,11 @@ fn rejects_incomplete_or_ambiguous_invocations() {
     for args in [
         vec!["exec", "--machine", "demo"],
         vec!["exec", "--machine", "demo", "--", "bash"],
-        vec!["shell", "--machine", "demo", "--", "/bin/sh"],
+        vec!["shell", "--machine", "demo", "--", "sh"],
+        vec!["shell", "--machine", "demo", "-E", "TERM"],
+        vec!["shell-attached", "--machine", "demo", "-E", "TERM"],
+        vec!["shell-attached", "--machine", "demo", "-E", "=value"],
+        vec!["shell-attached", "--machine", "demo", "--", "/bin/sh"],
         vec!["shell", "--machine", "demo", "--machine", "other"],
         vec!["shell", "--machine"],
         vec!["shell", "--machine", ""],
@@ -148,6 +237,7 @@ fn help_is_available_for_root_and_subcommands() {
         &["-h"][..],
         &["exec", "--help"][..],
         &["shell", "-h"][..],
+        &["shell-attached", "--help"][..],
         &["login", "--help"][..],
         &["help", "exec"][..],
     ] {
@@ -155,6 +245,25 @@ fn help_is_available_for_root_and_subcommands() {
         assert_eq!(error.kind(), ErrorKind::DisplayHelp);
         assert!(error.to_string().contains("Usage:"));
         assert!(!error.use_stderr());
+    }
+}
+
+#[test]
+fn shell_and_login_help_use_the_same_compact_option_layout() {
+    for (command, takes_environment) in
+        [("shell", true), ("shell-attached", true), ("login", false)]
+    {
+        let help = parse(&[command, "--help"]).unwrap_err().to_string();
+        assert_eq!(help, parse(&[command, "-h"]).unwrap_err().to_string());
+        assert!(!help.contains("[default:"), "{help}");
+        assert!(
+            help.lines().any(|line| {
+                line.trim_start().starts_with("--socket <PATH>")
+                    && line.contains("Override the broker socket")
+            }),
+            "{help}"
+        );
+        assert_eq!(help.contains("-E, --env <NAME=VALUE>"), takes_environment);
     }
 }
 

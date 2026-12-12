@@ -1,7 +1,9 @@
 use super::fixture::{command, final_exit, protocol, ready, reply, Server, BROKER, PREPARATION};
 use crate::control::{receive_guest_frame, send_guest_frame};
 use crate::session_clock::drive_io;
-use lasper_guest_host_transport::{open_shell, ShellOpenError, StartError, StartOutcome};
+use lasper_guest_host_transport::{
+    open_attached_shell, AttachedShellOpenError, StartError, StartOutcome,
+};
 use lasper_guest_protocol::{
     ErrorFrame, ExecutionKind, ExitReason, GuestErrorCode, GuestOperation, GuestProcess,
     PreparationControlKind, PrepareRequest, ProcessEnvironment, TerminalSize,
@@ -91,7 +93,7 @@ async fn failed_shell_open_preserves_terminal_diagnostics_and_the_control_owner(
                 ..Default::default()
             })
             .await;
-        let error = drive_io(open_shell(
+        let error = drive_io(open_attached_shell(
             &client,
             "alice".into(),
             size,
@@ -99,7 +101,7 @@ async fn failed_shell_open_preserves_terminal_diagnostics_and_the_control_owner(
         ))
         .await
         .expect_err("shell did not accept Start");
-        let ShellOpenError::Start {
+        let AttachedShellOpenError::Start {
             outcome,
             session,
             mut pty,

@@ -37,6 +37,8 @@ pub enum ExecutionDetails {
     },
     /// The login launcher and tree are described by the summary.
     LoginSession,
+    /// The shell program's result and the remaining tree are in the summary.
+    ShellSession,
 }
 
 /// The prefix of the command retained by the broker.

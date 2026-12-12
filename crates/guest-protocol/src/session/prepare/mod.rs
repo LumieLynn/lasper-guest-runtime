@@ -54,7 +54,35 @@ pub enum GuestProcess<'a> {
     LoginShell,
     /// Starts the guest login program, which selects and authenticates the account.
     ManagedLogin,
+    /// Opens the guest's PAM session and starts the account's login shell.
+    ManagedShell,
+    /// Opens the guest's PAM session and starts the caller's program.
+    ManagedShellCommand(#[serde(borrow)] ShellCommand<'a>),
     Command(#[serde(borrow)] CommandArgv<'a>),
+}
+
+/// A managed shell executable and its argv. An empty argv uses the executable
+/// path as argv[0]. Otherwise the caller supplies argv[0] explicitly.
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+pub struct ShellCommand<'a>(CommandArgv<'a>);
+
+impl<'a> ShellCommand<'a> {
+    pub fn new(executable: &'a str, argv: &[&'a str]) -> Result<Self, PayloadCodecError> {
+        Self::try_from_iter(executable, argv.iter().copied())
+    }
+
+    pub fn try_from_iter(
+        executable: &'a str,
+        argv: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, PayloadCodecError> {
+        CommandArgv::try_from_iter(core::iter::once(executable).chain(argv)).map(Self)
+    }
+
+    /// Copies the executable followed by the exact argv, all NUL-terminated.
+    pub fn write_nul_terminated_into(&self, output: &mut [u8]) -> Result<usize, PayloadCodecError> {
+        self.0.write_nul_terminated_into(output)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -493,11 +521,29 @@ impl<'a> PrepareRequest<'a> {
         Ok(request)
     }
 
+    pub fn managed_shell(
+        user: &str,
+        command: Option<ShellCommand<'a>>,
+        environment: ProcessEnvironment<'a>,
+        size: TerminalSize,
+    ) -> Result<Self, PayloadCodecError> {
+        Self::new(
+            user,
+            ExecutionKind::Terminal,
+            command.map_or(
+                GuestProcess::ManagedShell,
+                GuestProcess::ManagedShellCommand,
+            ),
+            environment,
+            Some(size),
+        )
+    }
+
     pub fn environment(&self) -> &ProcessEnvironment<'a> {
         &self.environment
     }
 
-    /// The account selected by the caller for a command or an attached shell.
+    /// The account selected by the caller. The login program selects its own.
     pub fn user(&self) -> Option<&str> {
         self.user.as_ref().map(String::as_str)
     }
@@ -507,8 +553,18 @@ impl<'a> PrepareRequest<'a> {
     }
 
     pub const fn is_managed(&self) -> bool {
-        matches!(self.execution, ExecutionKind::Detached)
-            || matches!(self.process, GuestProcess::ManagedLogin)
+        matches!(self.execution, ExecutionKind::Detached) || self.has_managed_terminal()
+    }
+
+    pub const fn has_managed_terminal(&self) -> bool {
+        matches!(self.process, GuestProcess::ManagedLogin) || self.is_managed_shell()
+    }
+
+    pub const fn is_managed_shell(&self) -> bool {
+        matches!(
+            self.process,
+            GuestProcess::ManagedShell | GuestProcess::ManagedShellCommand(_)
+        )
     }
 
     pub fn process(&self) -> &GuestProcess<'a> {
@@ -518,6 +574,9 @@ impl<'a> PrepareRequest<'a> {
     pub(crate) const fn required_extension(&self) -> Option<crate::extension::ExtensionId> {
         match self.process {
             GuestProcess::ManagedLogin => Some(crate::extension::ExtensionId::LOGIN_SESSION),
+            GuestProcess::ManagedShell | GuestProcess::ManagedShellCommand(_) => {
+                Some(crate::extension::ExtensionId::SHELL_SESSION)
+            }
             GuestProcess::LoginShell | GuestProcess::Command(_) => None,
         }
     }
@@ -554,7 +613,7 @@ impl<'a> PrepareRequest<'a> {
     ) -> Result<(), PrepareRequestField> {
         match (self.process(), self.user()) {
             (GuestProcess::ManagedLogin, None) => {}
-            (GuestProcess::Command(_) | GuestProcess::LoginShell, Some(user)) => {
+            (process, Some(user)) if !matches!(process, GuestProcess::ManagedLogin) => {
                 validate_user_name(user).map_err(|_| PrepareRequestField::User)?;
                 if user.len() > capacities.user_name_bytes {
                     return Err(PrepareRequestField::User);
@@ -565,20 +624,21 @@ impl<'a> PrepareRequest<'a> {
         self.environment
             .validate(capacities)
             .map_err(|_| PrepareRequestField::Environment)?;
-        if matches!(self.process, GuestProcess::ManagedLogin) {
-            if self.execution != ExecutionKind::Terminal {
-                return Err(PrepareRequestField::Stdio);
-            }
-            if !self
+        if self.has_managed_terminal() && self.execution != ExecutionKind::Terminal {
+            return Err(PrepareRequestField::Stdio);
+        }
+        if matches!(self.process, GuestProcess::ManagedLogin)
+            && !self
                 .environment
                 .entries()
                 .iter()
                 .all(EnvironmentEntry::is_terminal_setting)
-            {
-                return Err(PrepareRequestField::Environment);
-            }
+        {
+            return Err(PrepareRequestField::Environment);
         }
-        if let GuestProcess::Command(argv) = &self.process {
+        if let GuestProcess::Command(argv) | GuestProcess::ManagedShellCommand(ShellCommand(argv)) =
+            &self.process
+        {
             argv.validate_with(capacities)
                 .map_err(|_| PrepareRequestField::Argv)?;
         }

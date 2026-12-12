@@ -1,6 +1,6 @@
 use lasper_guest_protocol::extension::{login, ExtensionUnavailable, Selection};
 use lasper_guest_protocol::managed::{
-    self, ExecutionId, Inspection, InspectionDetails, Launch, ManagedKind, Request, Status, Tree,
+    ExecutionId, InspectionDetails, Launch, ManagedKind, Request, Tree,
 };
 use lasper_guest_protocol::*;
 use std::{
@@ -14,7 +14,10 @@ use std::{
         },
     },
     path::Path,
-    time::{Duration, Instant},
+};
+
+use super::managed_terminal::{
+    exchange_identity, inspect, list, manage, read_status, select_extension, wait_for,
 };
 
 pub(super) fn install() {
@@ -99,7 +102,7 @@ pub(super) fn managed_lifecycle(root: &Path) {
     drop(master);
     drop(stream);
 
-    let active = inspect(root, id).status;
+    let active = inspect(root, id, InspectionDetails::LoginSession);
     assert_eq!(active.kind, ManagedKind::LoginSession);
     assert_eq!(active.launch, Launch::Started);
     assert_eq!(active.primary, Some(ExitStatus::Exited(7)));
@@ -110,7 +113,7 @@ pub(super) fn managed_lifecycle(root: &Path) {
         || list(root, id).tree == Tree::Complete,
     );
     assert_eq!(
-        inspect(root, id).status.primary,
+        inspect(root, id, InspectionDetails::LoginSession).primary,
         Some(ExitStatus::Exited(7))
     );
 }
@@ -146,7 +149,7 @@ pub(super) fn detached_terminal(root: &Path) {
                 || written.exists(),
             );
         }
-        let active = inspect(root, id).status;
+        let active = inspect(root, id, InspectionDetails::LoginSession);
         assert_eq!(active.tree, Tree::Active);
         assert_eq!(active.primary, None);
         let (mut stream, count) = manage(root, id.broker, Request::Stop(id));
@@ -156,7 +159,7 @@ pub(super) fn detached_terminal(root: &Path) {
             list(root, id).tree == Tree::Complete
         });
         assert_eq!(
-            inspect(root, id).status.reason,
+            inspect(root, id, InspectionDetails::LoginSession).reason,
             Some(ExitReason::SupervisorStopped)
         );
     }
@@ -193,42 +196,23 @@ fn start(root: &Path) -> Login {
         )
         .unwrap(),
     );
-    let mut bytes = [0; 4096];
-    let length = protocol.encode_prepare_frame(&request, &mut bytes).unwrap();
-    let header = ControlFrameHeader::decode(&bytes[..CONTROL_FRAME_HEADER_BYTES]).unwrap();
-    super::wire::send(
-        stream.as_raw_fd(),
-        header,
-        &bytes[CONTROL_FRAME_HEADER_BYTES..length],
-        &[],
-    )
-    .unwrap();
-    let (ready, mut descriptors) = super::client::ready(&stream, &request);
+    super::client::send_prepare(&stream, protocol, &request);
+    let (ready, mut descriptors) = super::client::receive_ready(&stream, protocol, &request);
     let mut master = fs::File::from(descriptors.remove(0));
     let id = ExecutionId {
         broker,
         preparation: ready.response().preparation_id(),
     };
     let identity = UnixDatagram::from(descriptors.remove(0));
-    identity
-        .set_read_timeout(Some(Duration::from_secs(4)))
-        .unwrap();
-    let challenge = ready.identity_challenge([7; 32]);
-    let profile = protocol.profile();
-    let mut packet = [0; MAX_IDENTITY_MESSAGE_BYTES];
-    let length = profile
-        .encode_identity_challenge(challenge, &mut packet)
-        .unwrap();
-    identity.send(&packet[..length]).unwrap();
-    let length = identity.recv(&mut packet).unwrap();
-    let observed = profile
-        .decode_identity_reply(&packet[..length], challenge, request.request())
-        .unwrap();
+    let observed = exchange_identity(&identity, protocol, &ready, request.request());
     assert!(observed.is_login_launcher());
     assert_eq!(observed.guest_user(), None);
     assert_eq!(observed.guest_uid(), 0);
-    assert_eq!(inspect(root, id).status.launch, Launch::Preparing);
-    super::client::start(&stream, &request, &ready);
+    assert_eq!(
+        inspect(root, id, InspectionDetails::LoginSession).launch,
+        Launch::Preparing
+    );
+    super::client::start_with_protocol(&stream, protocol, &request, &ready);
     let mut prompt = [0; b"fixture login: ".len()];
     let mut received = 0;
     wait_for("login did not prompt", || {
@@ -264,80 +248,13 @@ fn select(
     root: &Path,
     required: login::FeatureSet,
 ) -> (UnixStream, BrokerId, NegotiatedProtocol, Selection) {
-    let mut stream = UnixStream::connect(root.join("var/opt/lasper/guest-exec.sock")).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(4)))
-        .unwrap();
-    let request = HelloRequest::from_offer(
-        HelloOffer::local(ControlLimits::CURRENT).with_extension_negotiation(),
-        FeatureSet::WORKER_PIDFD,
-    )
-    .unwrap();
-    let (broker, protocol) = super::client::exchange_hello(&mut stream, request);
-    let request = login::DEFINITION
+    let offer = login::DEFINITION
         .offer(
             login::FeatureSet::MANAGED_LIFETIME
                 .union(login::FeatureSet::TERMINAL_ENVIRONMENT)
                 .capabilities(),
             required.into_wire(),
         )
-        .unwrap()
-        .request(2);
-    let (header, payload) = request.encode(protocol).unwrap();
-    super::wire::send(stream.as_raw_fd(), header, &payload, &[]).unwrap();
-    let frame = super::wire::receive(stream.as_raw_fd()).unwrap();
-    let selection = request
-        .decode_selection(protocol, frame.header, &frame.payload)
         .unwrap();
-    (stream, broker, protocol, selection)
-}
-
-fn list(root: &Path, id: ExecutionId) -> Status {
-    let (mut stream, count) = manage(root, id.broker, Request::List);
-    (0..count)
-        .map(|_| read_status(&mut stream))
-        .find(|status| status.preparation == id.preparation)
-        .unwrap()
-}
-
-fn inspect(root: &Path, id: ExecutionId) -> Inspection {
-    let (mut stream, count) = manage(root, id.broker, Request::Inspect(id));
-    assert_eq!(count, 1);
-    let mut bytes = [0; managed::STATUS_BYTES];
-    stream.read_exact(&mut bytes).unwrap();
-    let inspection = Inspection::decode(&bytes).unwrap();
-    assert_eq!(inspection.status.preparation, id.preparation);
-    assert_eq!(inspection.details, InspectionDetails::LoginSession);
-    inspection
-}
-
-fn wait_for(message: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while !condition() {
-        assert!(Instant::now() < deadline, "{message}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn manage(root: &Path, broker: BrokerId, request: Request) -> (UnixStream, usize) {
-    let mut stream = UnixStream::connect(
-        root.join("var/opt/lasper")
-            .join(lasper_guest_protocol::endpoint::MANAGEMENT_SOCKET_NAME_STR),
-    )
-    .unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(4)))
-        .unwrap();
-    stream.write_all(&request.encode()).unwrap();
-    let mut bytes = [0; managed::RESPONSE_HEADER_BYTES];
-    stream.read_exact(&mut bytes).unwrap();
-    let (actual_broker, count) = managed::decode_response_header(bytes).unwrap();
-    assert_eq!(broker, actual_broker);
-    (stream, count)
-}
-
-fn read_status(stream: &mut UnixStream) -> Status {
-    let mut bytes = [0; managed::STATUS_BYTES];
-    stream.read_exact(&mut bytes).unwrap();
-    Status::decode(bytes).unwrap()
+    select_extension(root, offer)
 }

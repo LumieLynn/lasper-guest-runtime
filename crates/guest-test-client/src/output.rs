@@ -3,7 +3,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use lasper_guest_host_transport::{
     CommandPreview, ExecutionDetails, ExecutionId, ExecutionInspection, ExecutionSummary,
-    ExecutionTimeout, ExitReason, ExitStatus, Launch, ManagedKind, StopOutcome, StopResult, Tree,
+    ExecutionTimeout, ExitReason, ExitStatus, ExtensionUnavailable, Launch, ManagedKind,
+    StopOutcome, StopResult, Tree,
 };
 
 const INSPECT_LABEL_WIDTH: usize = "Execution timeout".len();
@@ -11,6 +12,20 @@ const INSPECT_LABEL_WIDTH: usize = "Execution timeout".len();
 pub fn login_session(output: &mut impl io::Write, id: ExecutionId) -> io::Result<()> {
     writeln!(output, "Managed login session")?;
     writeln!(output, "  Execution ID  {id}")?;
+    output.flush()
+}
+
+pub fn shell_session(output: &mut impl io::Write, id: ExecutionId) -> io::Result<()> {
+    writeln!(output, "Managed shell session")?;
+    writeln!(output, "  Execution ID  {id}")?;
+    output.flush()
+}
+
+pub fn shell_fallback(output: &mut impl io::Write, reason: ExtensionUnavailable) -> io::Result<()> {
+    writeln!(
+        output,
+        "PAM shell session unavailable ({reason}); opening an attached session without PAM."
+    )?;
     output.flush()
 }
 
@@ -43,6 +58,7 @@ pub fn execution_list(
             match execution.kind {
                 ManagedKind::DetachedCommand => "Command",
                 ManagedKind::LoginSession => "Login",
+                ManagedKind::ShellSession => "Shell",
             },
             launch_label(execution.launch),
             tree_label(execution.tree),
@@ -68,7 +84,7 @@ pub fn execution_inspection(
             }
             write_execution_timeout(output, *execution_timeout)?;
         }
-        ExecutionDetails::LoginSession => {}
+        ExecutionDetails::LoginSession | ExecutionDetails::ShellSession => {}
     }
     write_status(
         output,
@@ -111,6 +127,7 @@ fn write_execution_heading(
     match kind {
         ManagedKind::DetachedCommand => writeln!(output, "Execution {id}"),
         ManagedKind::LoginSession => writeln!(output, "Login session {id}"),
+        ManagedKind::ShellSession => writeln!(output, "Shell session {id}"),
     }
 }
 
@@ -133,6 +150,7 @@ fn write_status(
     let process = match kind {
         ManagedKind::DetachedCommand => "Primary process",
         ManagedKind::LoginSession => "Login launcher",
+        ManagedKind::ShellSession => "Shell program",
     };
     write_field_label(output, process)?;
     write_primary(output, primary)?;
@@ -157,6 +175,7 @@ fn exit_reason_label(reason: ExitReason) -> &'static str {
         ExitReason::WorkerExitedBeforeStart => "Worker exited before Start",
         ExitReason::WorkerExited => "Worker exited",
         ExitReason::ExecFailed => "Exec failed",
+        ExitReason::LaunchFailed => "Session launch failed",
         ExitReason::StartOutcomeUnknown => "Start outcome unknown",
         ExitReason::SupervisorStopped => "Supervisor stopped",
         ExitReason::ExecutionTimedOut => "Execution timed out",

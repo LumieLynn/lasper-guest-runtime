@@ -88,7 +88,8 @@ impl<'payload> IdentityWorker<'payload> {
 /// A guest report whose IDs map to the kernel credentials of its live sender.
 /// The caller must also establish machine membership. For a named account the
 /// guest helper resolves the name to those IDs. A login launcher observation
-/// covers the root worker before the guest selects an account.
+/// covers the root worker before the guest selects an account. A shell
+/// launcher observation covers the root PAM executor, not its target user.
 #[derive(Debug)]
 pub struct WorkerIdentityObservation {
     reply: GuestIdentityReply,

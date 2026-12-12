@@ -1,9 +1,15 @@
 use clap::{error::ErrorKind, Arg, ArgAction, ArgGroup, Command};
 use std::{env, fmt::Write, fs, path::PathBuf};
 
+#[cfg(feature = "pam-shell")]
+#[path = "build/shell.rs"]
+mod shell;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
+    #[cfg(feature = "pam-shell")]
+    shell::build(&output);
     let mut command = Command::new("lasper-guest-runtime")
         .about("Guest session runtime for systemd-nspawn containers")
         .disable_help_subcommand(true)

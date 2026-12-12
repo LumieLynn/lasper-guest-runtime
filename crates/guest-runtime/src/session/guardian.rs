@@ -12,8 +12,10 @@ use super::{
     SessionLifecycle, SessionPhase, StartDecision, WorkerBootstrap, WorkerProcessObservation,
 };
 
-// Detached Start can outlive the host connection even without an execution timeout.
-const DETACHED_EXEC_CONFIRMATION_MS: u64 = 5_000;
+// Managed Start can outlive the host connection. PAM can talk to other guest
+// services before exec, unlike the local exec of a command or /bin/login.
+const EXEC_CONFIRMATION_MS: u64 = 5_000;
+const PAM_EXEC_CONFIRMATION_MS: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuardianObservation {
@@ -75,8 +77,8 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
         self.worker.managed()
     }
 
-    pub(super) fn login_terminal(&self) -> Option<&crate::linux::Descriptor> {
-        self.worker.login_terminal()
+    pub(super) fn managed_terminal(&self) -> Option<&crate::linux::Descriptor> {
+        self.worker.managed_terminal()
     }
 
     pub const fn pid(&self) -> i32 {
@@ -177,10 +179,15 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
         // Keep a reported exec failure visible after exit. A known exit can
         // complete the session even if no Running observation was sent.
         let action = match (self.phase(), worker.exec) {
-            (SessionPhase::Starting, Some(ExecOutcome::Failed { errno })) => self
-                .session
-                .exec_outcome(ExecOutcome::Failed { errno })
-                .map_err(GuardianError::Lifecycle)?,
+            (SessionPhase::Starting, Some(ExecOutcome::Failed { errno })) => match worker.failure {
+                Some(failure) if failure.stage != super::WorkerStage::Exec => {
+                    self.session.fail(CleanupReason::LaunchFailed)
+                }
+                _ => self
+                    .session
+                    .exec_outcome(ExecOutcome::Failed { errno })
+                    .map_err(GuardianError::Lifecycle)?,
+            },
             _ if worker.failure.is_some() => self.session.worker_failed(),
             _ if worker.error.is_some() => {
                 self.session.fail(CleanupReason::WorkerObservationFailed)
@@ -424,8 +431,12 @@ impl<'a, 'control> SessionGuardian<'a, 'control> {
         }
         self.execution_deadline_ms = execution_deadline_ms;
         if self.managed() {
-            self.exec_confirmation_deadline_ms =
-                Some(now_ms.saturating_add(DETACHED_EXEC_CONFIRMATION_MS));
+            let budget = if self.worker.is_pam_shell() {
+                PAM_EXEC_CONFIRMATION_MS
+            } else {
+                EXEC_CONFIRMATION_MS
+            };
+            self.exec_confirmation_deadline_ms = Some(now_ms.saturating_add(budget));
         }
         Ok(StartAcceptedFrame::new(request_id, token))
     }

@@ -49,6 +49,7 @@ fn managed_status_preserves_every_exit_reason() {
         ExitReason::StartOutcomeUnknown,
         ExitReason::SupervisorStopped,
         ExitReason::ExecutionTimedOut,
+        ExitReason::LaunchFailed,
     ] {
         let status = Status {
             preparation: PreparationId::new([2; 16]),
@@ -71,12 +72,20 @@ fn managed_status_preserves_every_exit_reason() {
     };
     let mut bytes = status.encode();
     assert_eq!(bytes[24], 0);
-    bytes[24] = 16;
+    bytes[24] = 17;
     assert_eq!(Status::decode(bytes), None);
 
     assert_eq!(Status::decode(status.encode()), Some(status));
     let mut bytes = status.encode();
     bytes[25] = 2;
+    assert_eq!(
+        Status::decode(bytes),
+        Some(Status {
+            kind: managed::ManagedKind::ShellSession,
+            ..status
+        })
+    );
+    bytes[25] = 3;
     assert_eq!(Status::decode(bytes), None);
     let mut bytes = status.encode();
     bytes[26] = 1;

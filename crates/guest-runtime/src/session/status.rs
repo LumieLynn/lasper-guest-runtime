@@ -1,4 +1,4 @@
-use super::GuardianError;
+use super::{GuardianError, WorkerExit};
 use crate::linux::uapi::errno::EAGAIN;
 use crate::linux::Descriptor;
 
@@ -24,13 +24,14 @@ impl WorkerFailure {
             | WorkerStage::HomeDirectory
             | WorkerStage::LoginShell
             | WorkerStage::LoginDisabled
-            | WorkerStage::Environment => FailureClass::Configuration,
+            | WorkerStage::Environment
+            | WorkerStage::Pam => FailureClass::Configuration,
             WorkerStage::SupplementaryGroups
             | WorkerStage::GroupIdentity
             | WorkerStage::UserIdentity
             | WorkerStage::TerminalOwnership => FailureClass::Permission,
             WorkerStage::StandardIo | WorkerStage::Start => FailureClass::Io,
-            WorkerStage::Identity => FailureClass::Unavailable,
+            WorkerStage::Identity | WorkerStage::ShellExecutor => FailureClass::Unavailable,
             WorkerStage::Descriptors
             | WorkerStage::Session
             | WorkerStage::Signals
@@ -67,6 +68,13 @@ enum Setup {
     Prepared,
 }
 
+enum Target {
+    Direct,
+    Waiting,
+    Executed,
+    Exited(WorkerExit),
+}
+
 /// The pipe spans setup and exec. Eight-byte records report progress/failure;
 /// a clean EOF is interpreted by the process owner together with wait status.
 pub(super) struct WorkerStatus {
@@ -76,10 +84,11 @@ pub(super) struct WorkerStatus {
     closed: bool,
     setup: Setup,
     failure: Option<WorkerFailure>,
+    target: Target,
 }
 
 impl WorkerStatus {
-    pub(super) fn new(pipe: Descriptor) -> Self {
+    pub(super) fn new(pipe: Descriptor, managed_shell: bool) -> Self {
         Self {
             pipe,
             bytes: [0; 8],
@@ -87,6 +96,11 @@ impl WorkerStatus {
             closed: false,
             setup: Setup::Creating,
             failure: None,
+            target: if managed_shell {
+                Target::Waiting
+            } else {
+                Target::Direct
+            },
         }
     }
 
@@ -95,6 +109,15 @@ impl WorkerStatus {
     }
     pub(super) const fn closed(&self) -> bool {
         self.closed
+    }
+    pub(super) const fn target_executed(&self) -> bool {
+        matches!(self.target, Target::Executed | Target::Exited(_))
+    }
+    pub(super) const fn target_exit(&self) -> Option<WorkerExit> {
+        match self.target {
+            Target::Exited(exit) => Some(exit),
+            _ => None,
+        }
     }
     pub(super) fn prepared(&self) -> bool {
         self.setup == Setup::Prepared
@@ -144,6 +167,31 @@ impl WorkerStatus {
         }
         let stage = u32::from_le_bytes(self.bytes[..4].try_into().unwrap());
         let errno = i32::from_le_bytes(self.bytes[4..].try_into().unwrap());
+        // The PAM executor keeps this writer open for both the target launch
+        // and the target wait status. Its own exec and exit are not evidence.
+        if self.setup == Setup::Prepared {
+            const EXECUTED: u32 = u32::MAX - 1;
+            const EXITED: u32 = u32::MAX - 2;
+            const SIGNALED: u32 = u32::MAX - 3;
+            match (stage, &self.target) {
+                (EXECUTED, Target::Waiting) if errno == 0 => {
+                    self.target = Target::Executed;
+                    return Ok(());
+                }
+                (EXITED, Target::Executed) if (0..=255).contains(&errno) => {
+                    self.target = Target::Exited(WorkerExit::Exited(errno));
+                    return Ok(());
+                }
+                (SIGNALED, Target::Executed) if (1..=64).contains(&errno) => {
+                    self.target = Target::Exited(WorkerExit::Signaled(errno));
+                    return Ok(());
+                }
+                (_, Target::Executed | Target::Exited(_)) => {
+                    return Err(GuardianError::InvalidStatus)
+                }
+                _ => {}
+            }
+        }
         match (stage, errno, self.setup) {
             (u32::MAX, 0, Setup::Creating) => self.setup = Setup::SessionEstablished,
             (0, 0, Setup::SessionEstablished) => self.setup = Setup::Prepared,

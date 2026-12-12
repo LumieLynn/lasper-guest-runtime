@@ -57,13 +57,14 @@ use stream::{HandshakeError, ReceivedControlFrame, UnixControlStream};
 pub use target::{MachineRegistration, MachineTarget, MachineTargetSource};
 
 pub use client::{
-    open_shell, ClientOptions, ClientTimeouts, CommandPreview, DetachedLaunchError,
-    DetachedPreparation, DetachedProcessSpec, DetachedStartError, ExecutionDetails,
-    ExecutionInspection, ExecutionSummary, ExecutionTimeout, GuestClient, LoginLauncherExit,
-    LoginPreparation, LoginPrepareError, LoginSession, LoginSpec, LoginStartError,
-    LoginStartOutcome, LoginTerminal, LoginWaitError, PrepareCapacityError, PrepareError, Prepared,
-    ProcessSpec, Program, RequestError, RuntimeInfo, Session, ShellOpenError, StartOptions, Stdio,
-    StopOutcome, StopResult, DEFAULT_ENDPOINT,
+    open_attached_shell, AttachedShellOpenError, ClientOptions, ClientTimeouts, CommandPreview,
+    DetachedLaunchError, DetachedPreparation, DetachedProcessSpec, DetachedStartError,
+    ExecutionDetails, ExecutionInspection, ExecutionSummary, ExecutionTimeout, GuestClient,
+    LoginSpec, LoginTerminal, ManagedTerminalPreparation, ManagedTerminalPrepareError,
+    ManagedTerminalSession, ManagedTerminalStart, ManagedTerminalStartError,
+    ManagedTerminalWaitError, PrepareCapacityError, PrepareError, Prepared, ProcessSpec, Program,
+    RequestError, RuntimeInfo, Session, ShellProgram, ShellSpec, StartOptions, Stdio, StopOutcome,
+    StopResult, DEFAULT_ENDPOINT,
 };
 pub use io::{PipeReader, PtyMaster, SessionIo};
 pub use lasper_guest_protocol::managed::{ExecutionId, Launch, ManagedKind, Tree};

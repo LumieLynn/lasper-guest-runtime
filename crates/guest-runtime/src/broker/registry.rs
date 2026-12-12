@@ -218,6 +218,7 @@ impl Registry {
                 execution_timeout: execution.timeout,
             },
             ManagedKind::LoginSession => InspectionDetails::LoginSession,
+            ManagedKind::ShellSession => InspectionDetails::ShellSession,
         };
         Some(Inspection {
             status: execution.status,

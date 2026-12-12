@@ -237,23 +237,28 @@ pub fn wait_until(mut condition: impl FnMut() -> bool) {
 }
 
 pub fn initialize_guest(privileged: bool) {
-    initialize_guest_inner(privileged, None);
+    initialize_guest_inner(privileged, |_| {});
 }
 
 pub fn initialize_guest_binary(binary: &str) {
-    initialize_guest_binary_as(binary, false);
+    initialize_guest_binary_as(binary, false, |_| {});
 }
 
-pub fn initialize_guest_binary_as(binary: &str, privileged: bool) {
-    initialize_guest_inner(privileged, Some(binary));
+pub fn initialize_guest_binary_as(
+    binary: &str,
+    privileged: bool,
+    install: impl FnOnce(&super::accounts::Fixture),
+) {
+    initialize_guest_inner(privileged, |root| {
+        root.install_program(binary, "bin/guest-exec");
+        install(root);
+    });
 }
 
-fn initialize_guest_inner(privileged: bool, binary: Option<&str>) {
+fn initialize_guest_inner(privileged: bool, install: impl FnOnce(&super::accounts::Fixture)) {
     let guard = super::accounts::initialize(privileged);
-    if let Some(binary) = binary {
-        super::accounts::get().install_program(binary, "bin/guest-exec");
-    }
     let root = super::accounts::get();
+    install(root);
     assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNS) }, 0);
     assert_eq!(
         unsafe {

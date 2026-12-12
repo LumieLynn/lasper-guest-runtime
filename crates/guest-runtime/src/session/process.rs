@@ -6,8 +6,8 @@
 use crate::linux::uapi::errno::EIO;
 use core::marker::PhantomData;
 use lasper_guest_protocol::{
-    ExecutionKind, GuestProcess, PreparationId, PrepareReady, PrepareRequestFrame,
-    SessionPayloadError, StartRequest,
+    ExecutionKind, PreparationId, PrepareReady, PrepareRequestFrame, SessionPayloadError,
+    StartRequest,
 };
 
 use super::children::{Children, CleanupProgress};
@@ -114,11 +114,11 @@ impl<'a> GuardianWorker<'a> {
                     .initial_size()
                     .ok_or(GuardianError::NotPrepared)?;
                 let terminal = Terminal::new(size).context("create worker terminal")?;
-                if matches!(request.request().process(), GuestProcess::ManagedLogin) {
+                if request.request().has_managed_terminal() {
                     terminal
                         .master
                         .nonblocking()
-                        .context("configure login terminal master")?;
+                        .context("configure managed terminal master")?;
                 }
                 (
                     Some(terminal.master),
@@ -197,7 +197,7 @@ impl<'a> GuardianWorker<'a> {
             stdout,
             stderr,
             start: StartDelivery::Waiting(start.writer),
-            status: WorkerStatus::new(status.reader),
+            status: WorkerStatus::new(status.reader, request.request().is_managed_shell()),
             exec: None,
             exit: None,
             error: fault,
@@ -210,8 +210,8 @@ impl<'a> GuardianWorker<'a> {
         self.request.request().is_managed()
     }
 
-    fn managed_login(&self) -> bool {
-        matches!(self.request.request().process(), GuestProcess::ManagedLogin)
+    pub(super) fn is_pam_shell(&self) -> bool {
+        self.request.request().is_managed_shell()
     }
 
     pub const fn pid(&self) -> i32 {
@@ -242,6 +242,14 @@ impl<'a> GuardianWorker<'a> {
             self.poll_status();
         }
         self.update_exec_observation();
+        if self.is_pam_shell()
+            && self.exec == Some(ExecOutcome::Started)
+            && self.exit.is_some()
+            && self.status.target_exit().is_none()
+            && self.children.progress() == CleanupProgress::NotStarted
+        {
+            self.record_error(GuardianError::InvalidStatus);
+        }
         let running_managed = self.managed() && self.exec == Some(ExecOutcome::Started);
         if self.error.is_some()
             || self.status.failure().is_some()
@@ -286,12 +294,21 @@ impl<'a> GuardianWorker<'a> {
         {
             self.record_error(GuardianError::InvalidStatus);
         }
-        if let Some(WorkerFailure {
-            stage: WorkerStage::Exec,
-            errno,
-        }) = self.status.failure()
-        {
-            self.exec = Some(ExecOutcome::Failed { errno });
+        let shell = self.is_pam_shell();
+        if let Some(failure) = self.status.failure() {
+            if failure.stage == WorkerStage::Exec || (shell && self.start.requested()) {
+                self.exec = Some(ExecOutcome::Failed {
+                    errno: failure.errno,
+                });
+                return;
+            }
+        }
+        if shell && self.exec.is_none() && matches!(self.start, StartDelivery::Sent) {
+            if self.status.target_executed() && self.error.is_none() {
+                self.exec = Some(ExecOutcome::Started);
+            } else if self.status.closed() || self.exit.is_some() {
+                self.exec = Some(ExecOutcome::Unknown);
+            }
             return;
         }
         if self.exec.is_some() || !self.start.requested() || !self.status.closed() {
@@ -333,7 +350,11 @@ impl<'a> GuardianWorker<'a> {
             prepared: self.setup_ready(),
             start_requested: self.start.requested(),
             exec: self.exec,
-            exit: self.exit,
+            exit: if self.is_pam_shell() && self.start.requested() {
+                self.status.target_exit()
+            } else {
+                self.exit
+            },
             failure: self.status.failure(),
             error: self.error,
             cleanup: self.children.progress(),
@@ -356,7 +377,7 @@ impl<'a> GuardianWorker<'a> {
             .map_err(GuardianError::PrepareFrame)?;
         let pidfd = self.pidfd.as_ref().ok_or(GuardianError::NotPrepared)?;
         let identity = self.identity.take().ok_or(GuardianError::NotPrepared)?;
-        let keep_terminal = self.managed_login();
+        let keep_terminal = self.request.request().has_managed_terminal();
         let stdout = self.stdout.take();
         let stderr = self.stderr.take();
         let (fds, count) = match self.terminal.as_ref() {
@@ -383,8 +404,8 @@ impl<'a> GuardianWorker<'a> {
         Ok(frame)
     }
 
-    pub(super) fn login_terminal(&self) -> Option<&Descriptor> {
-        if self.managed_login() {
+    pub(super) fn managed_terminal(&self) -> Option<&Descriptor> {
+        if self.request.request().has_managed_terminal() {
             self.terminal.as_ref()
         } else {
             None

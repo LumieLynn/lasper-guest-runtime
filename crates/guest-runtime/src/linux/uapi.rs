@@ -7,6 +7,8 @@ pub(crate) mod errno {
     pub(crate) const EINTR: i32 = 4;
     pub(crate) const EIO: i32 = 5;
     pub(crate) const E2BIG: i32 = 7;
+    #[cfg(feature = "pam-shell")]
+    pub(crate) const ENOEXEC: i32 = 8;
     pub(crate) const EBADF: i32 = 9;
     pub(crate) const ECHILD: i32 = 10;
     pub(crate) const EAGAIN: i32 = 11;
@@ -160,6 +162,8 @@ pub(crate) mod nr {
     pub(crate) const READ: usize = 0;
     pub(crate) const WRITE: usize = 1;
     pub(crate) const CLOSE: usize = 3;
+    #[cfg(feature = "pam-shell")]
+    pub(crate) const LSEEK: usize = 8;
     pub(crate) const MMAP: usize = 9;
     pub(crate) const MADVISE: usize = 28;
     #[allow(dead_code)]
@@ -224,6 +228,10 @@ pub(crate) mod nr {
     pub(crate) const DUP3: usize = 292;
     pub(crate) const PIPE2: usize = 293;
     pub(crate) const GETRANDOM: usize = 318;
+    #[cfg(feature = "pam-shell")]
+    pub(crate) const MEMFD_CREATE: usize = 319;
+    #[cfg(feature = "pam-shell")]
+    pub(crate) const EXECVEAT: usize = 322;
     pub(crate) const STATX: usize = 332;
     pub(crate) const PIDFD_OPEN: usize = 434;
     pub(crate) const PIDFD_SEND_SIGNAL: usize = 424;
@@ -251,6 +259,8 @@ pub(crate) mod nr {
     pub(crate) const CLOSE: usize = 57;
     pub(crate) const PIPE2: usize = 59;
     pub(crate) const GETDENTS64: usize = 61;
+    #[cfg(feature = "pam-shell")]
+    pub(crate) const LSEEK: usize = 62;
     pub(crate) const READ: usize = 63;
     pub(crate) const WRITE: usize = 64;
     pub(crate) const PPOLL: usize = 73;
@@ -298,6 +308,10 @@ pub(crate) mod nr {
     pub(crate) const MMAP: usize = 222;
     pub(crate) const WAIT4: usize = 260;
     pub(crate) const GETRANDOM: usize = 278;
+    #[cfg(feature = "pam-shell")]
+    pub(crate) const MEMFD_CREATE: usize = 279;
+    #[cfg(feature = "pam-shell")]
+    pub(crate) const EXECVEAT: usize = 281;
     pub(crate) const STATX: usize = 291;
     pub(crate) const PIDFD_OPEN: usize = 434;
     pub(crate) const PIDFD_SEND_SIGNAL: usize = 424;

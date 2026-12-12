@@ -24,8 +24,7 @@ use super::{
 use crate::stream::ControlIoEvent;
 use crate::BrokerConnection;
 use lasper_guest_protocol::{
-    ControlFrameHeader, GuestProcess, PreparationControl, PreparationControlKind,
-    PrepareRequestFrame,
+    ControlFrameHeader, PreparationControl, PreparationControlKind, PrepareRequestFrame,
 };
 use std::future::pending;
 use std::sync::Arc;
@@ -81,7 +80,9 @@ pub(super) async fn run(
     };
     let preparation = worker.ready().response().preparation_id();
     let hello = connection.hello();
-    let launcher_exit = matches!(request.request().process(), GuestProcess::ManagedLogin)
+    let launcher_exit = request
+        .request()
+        .has_managed_terminal()
         .then(|| Arc::new(LauncherExit::default()));
     let mut owner = Owner {
         wire_state,

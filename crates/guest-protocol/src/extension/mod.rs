@@ -2,6 +2,7 @@
 
 mod exchange;
 pub mod login;
+pub mod shell;
 
 pub(crate) use exchange::direction;
 pub use exchange::{ExtensionFrameError, ExtensionRequest, REQUEST_BYTES, RESPONSE_BYTES};
@@ -14,10 +15,12 @@ pub struct ExtensionId(u16);
 
 impl ExtensionId {
     pub const LOGIN_SESSION: Self = Self(1);
+    pub const SHELL_SESSION: Self = Self(2);
 
     pub fn definition(self) -> Option<&'static ExtensionDefinition> {
         match self {
             Self::LOGIN_SESSION => Some(&login::DEFINITION),
+            Self::SHELL_SESSION => Some(&shell::DEFINITION),
             #[cfg(test)]
             tests::COMMAND_EXTENSION_ID => Some(&tests::COMMAND_EXTENSION),
             _ => None,

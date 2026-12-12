@@ -116,8 +116,28 @@ impl<'a> WorkerBootstrap<'a> {
             Err(errno) => self.fail(WorkerFailure::new(WorkerStage::Memory, errno)),
         };
         let storage = memory.storage();
-        let account = Account::initialize(&mut storage.account);
         let request = self.request.request();
+        if request.is_managed_shell() {
+            if linux::effective_uid() != 0 {
+                self.fail(WorkerFailure::new(
+                    WorkerStage::Identity,
+                    crate::linux::uapi::errno::EPERM,
+                ));
+            }
+            #[cfg(feature = "pam-shell")]
+            {
+                let executor = match super::shell::PreparedShell::new(request, &mut storage.scratch)
+                {
+                    Ok(executor) => executor,
+                    Err(failure) => self.fail(failure),
+                };
+                let status = self.await_start(None, &mut storage.packet);
+                fail(&status, executor.execute(&status));
+            }
+            #[cfg(not(feature = "pam-shell"))]
+            self.fail(WorkerFailure::new(WorkerStage::ShellExecutor, EINVAL));
+        }
+        let account = Account::initialize(&mut storage.account);
         let account = if let Some(user) = request.user() {
             if let Err(failure) = account.load(user, &mut storage.scratch) {
                 self.fail(failure);
@@ -205,6 +225,11 @@ impl<'a> WorkerBootstrap<'a> {
                         account.username.as_str(),
                         account.uid,
                         account.gid,
+                    ),
+                    None if request.is_managed_shell() => GuestIdentityReply::shell_launcher(
+                        challenge,
+                        request,
+                        linux::effective_gid(),
                     ),
                     None => GuestIdentityReply::login_launcher(
                         challenge,

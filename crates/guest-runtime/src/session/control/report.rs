@@ -64,6 +64,7 @@ const fn exit_reason(reason: CleanupReason) -> ExitReason {
         CleanupReason::WorkerExitedBeforeStart => ExitReason::WorkerExitedBeforeStart,
         CleanupReason::WorkerExited => ExitReason::WorkerExited,
         CleanupReason::ExecFailed { .. } => ExitReason::ExecFailed,
+        CleanupReason::LaunchFailed => ExitReason::LaunchFailed,
         CleanupReason::StartOutcomeUnknown => ExitReason::StartOutcomeUnknown,
         CleanupReason::SupervisorStopped => ExitReason::SupervisorStopped,
         CleanupReason::ExecutionTimedOut => ExitReason::ExecutionTimedOut,
@@ -144,7 +145,7 @@ impl<'a> ExecutionReports<'a> {
         // Optional failure details must not suppress the primary exit facts.
         let failure = if matches!(
             reason,
-            ExitReason::WorkerPreparationFailed | ExitReason::ExecFailed
+            ExitReason::WorkerPreparationFailed | ExitReason::ExecFailed | ExitReason::LaunchFailed
         ) {
             self.observation
                 .worker
@@ -156,7 +157,7 @@ impl<'a> ExecutionReports<'a> {
         Ok(Some(report.with_failure(failure).unwrap_or(report)))
     }
 
-    pub(super) fn login_exit_report(&self) -> Result<Option<ExitReport>, GuardianError> {
+    pub(super) fn terminal_exit_report(&self) -> Result<Option<ExitReport>, GuardianError> {
         if self.reason.is_none()
             && self.execution == ExecutionStatus::Started
             && self.primary_exit.is_some()

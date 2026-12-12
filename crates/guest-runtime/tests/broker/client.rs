@@ -113,9 +113,18 @@ fn request_process<'a>(
         )
         .unwrap(),
     );
+    send_prepare(stream, protocol_for(&request), &request);
+    request
+}
+
+pub fn send_prepare(
+    stream: &UnixStream,
+    protocol: NegotiatedProtocol,
+    request: &PrepareRequestFrame<'_>,
+) {
     let mut payload = vec![0; MAX_CONTROL_FRAME_BYTES as usize];
-    let length = protocol_for(&request)
-        .encode_prepare_frame(&request, &mut payload)
+    let length = protocol
+        .encode_prepare_frame(request, &mut payload)
         .unwrap();
     let header = ControlFrameHeader::decode(&payload[..CONTROL_FRAME_HEADER_BYTES]).unwrap();
     super::wire::send(
@@ -125,11 +134,18 @@ fn request_process<'a>(
         &[],
     )
     .unwrap();
-    request
 }
 
 pub fn ready(
     stream: &UnixStream,
+    request: &PrepareRequestFrame<'_>,
+) -> (PrepareReadyFrame, Vec<std::os::fd::OwnedFd>) {
+    receive_ready(stream, protocol_for(request), request)
+}
+
+pub fn receive_ready(
+    stream: &UnixStream,
+    protocol: NegotiatedProtocol,
     request: &PrepareRequestFrame<'_>,
 ) -> (PrepareReadyFrame, Vec<std::os::fd::OwnedFd>) {
     let frame = super::wire::receive(stream.as_raw_fd()).unwrap();
@@ -139,7 +155,7 @@ pub fn ready(
         "Prepare rejected: {}",
         String::from_utf8_lossy(&frame.payload)
     );
-    let ready = protocol_for(request)
+    let ready = protocol
         .decode_ready(
             request,
             frame.header,
@@ -151,7 +167,15 @@ pub fn ready(
 }
 
 pub fn start(stream: &UnixStream, request: &PrepareRequestFrame<'_>, ready: &PrepareReadyFrame) {
-    let protocol = protocol_for(request);
+    start_with_protocol(stream, protocol_for(request), request, ready);
+}
+
+pub fn start_with_protocol(
+    stream: &UnixStream,
+    protocol: NegotiatedProtocol,
+    request: &PrepareRequestFrame<'_>,
+    ready: &PrepareReadyFrame,
+) {
     let start = StartFrame::new(
         11,
         StartRequest::new(request, ready.response().preparation_id(), None, None).unwrap(),
@@ -160,6 +184,12 @@ pub fn start(stream: &UnixStream, request: &PrepareRequestFrame<'_>, ready: &Pre
     let (header, length) = protocol.encode_start_frame(&start, &mut payload).unwrap();
     super::wire::send(stream.as_raw_fd(), header, &payload[..length], &[]).unwrap();
     let frame = super::wire::receive(stream.as_raw_fd()).unwrap();
+    assert_eq!(
+        frame.header.kind(),
+        MessageKind::Start,
+        "Start was not accepted: {}",
+        String::from_utf8_lossy(&frame.payload)
+    );
     protocol
         .decode_start_accepted(
             start.request_id(),

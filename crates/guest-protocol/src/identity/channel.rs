@@ -68,6 +68,7 @@ pub struct GuestIdentityReply {
 enum WorkerIdentity {
     GuestUser(String<MAX_GUEST_USER_NAME_BYTES>),
     LoginLauncher,
+    ShellLauncher,
 }
 
 impl GuestIdentityReply {
@@ -78,7 +79,7 @@ impl GuestIdentityReply {
         guest_uid: u32,
         guest_gid: u32,
     ) -> Result<Self, IdentityChannelError> {
-        if request.user() != Some(guest_user) {
+        if request.has_managed_terminal() || request.user() != Some(guest_user) {
             return Err(IdentityChannelError::UserMismatch);
         }
         Ok(Self::with_identity(
@@ -101,6 +102,23 @@ impl GuestIdentityReply {
         Ok(Self::with_identity(
             challenge,
             WorkerIdentity::LoginLauncher,
+            0,
+            guest_gid,
+        ))
+    }
+
+    /// Reports the root worker that will open PAM and start the selected account.
+    pub fn shell_launcher(
+        challenge: IdentityChallenge,
+        request: &PrepareRequest<'_>,
+        guest_gid: u32,
+    ) -> Result<Self, IdentityChannelError> {
+        if !request.is_managed_shell() {
+            return Err(IdentityChannelError::UserMismatch);
+        }
+        Ok(Self::with_identity(
+            challenge,
+            WorkerIdentity::ShellLauncher,
             0,
             guest_gid,
         ))
@@ -132,12 +150,16 @@ impl GuestIdentityReply {
     pub fn guest_user(&self) -> Option<&str> {
         match &self.identity {
             WorkerIdentity::GuestUser(user) => Some(user.as_str()),
-            WorkerIdentity::LoginLauncher => None,
+            WorkerIdentity::LoginLauncher | WorkerIdentity::ShellLauncher => None,
         }
     }
 
     pub const fn is_login_launcher(&self) -> bool {
         matches!(self.identity, WorkerIdentity::LoginLauncher)
+    }
+
+    pub const fn is_shell_launcher(&self) -> bool {
+        matches!(self.identity, WorkerIdentity::ShellLauncher)
     }
 
     pub const fn guest_uid(&self) -> u32 {
@@ -157,6 +179,8 @@ impl GuestIdentityReply {
             guest_user: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             login_launcher: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            shell_launcher: Option<bool>,
             guest_uid: u32,
             guest_gid: u32,
         }
@@ -166,6 +190,7 @@ impl GuestIdentityReply {
                 challenge: &self.challenge,
                 guest_user: self.guest_user(),
                 login_launcher: self.is_login_launcher().then_some(true),
+                shell_launcher: self.is_shell_launcher().then_some(true),
                 guest_uid: self.guest_uid,
                 guest_gid: self.guest_gid,
             },
@@ -197,6 +222,7 @@ struct WireGuestIdentityReply {
     challenge: [u8; IDENTITY_CHALLENGE_BYTES],
     guest_user: Option<String<MAX_GUEST_USER_NAME_BYTES>>,
     login_launcher: Option<bool>,
+    shell_launcher: Option<bool>,
     guest_uid: u32,
     guest_gid: u32,
 }
@@ -211,16 +237,19 @@ impl WireGuestIdentityReply {
         {
             return Err(IdentityChannelError::ChallengeMismatch);
         }
-        match (self.guest_user, self.login_launcher) {
-            (Some(user), None) => GuestIdentityReply::new(
+        match (self.guest_user, self.login_launcher, self.shell_launcher) {
+            (Some(user), None, None) => GuestIdentityReply::new(
                 challenge,
                 request,
                 user.as_str(),
                 self.guest_uid,
                 self.guest_gid,
             ),
-            (None, Some(true)) if self.guest_uid == 0 => {
+            (None, Some(true), None) if self.guest_uid == 0 => {
                 GuestIdentityReply::login_launcher(challenge, request, self.guest_gid)
+            }
+            (None, None, Some(true)) if self.guest_uid == 0 => {
+                GuestIdentityReply::shell_launcher(challenge, request, self.guest_gid)
             }
             _ => Err(IdentityChannelError::UserMismatch),
         }

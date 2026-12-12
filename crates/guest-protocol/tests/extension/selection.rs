@@ -1,10 +1,11 @@
 use super::login::FeatureSet as LoginFeatures;
+use super::shell::FeatureSet as ShellFeatures;
 use super::*;
 use crate::{
     negotiate_hello, BrokerId, CommandArgv, ControlFrame, ControlLimits, ExecutionKind,
     GuestOperation, GuestProcess, HelloOffer, HelloRequest, PayloadCodecError, PrepareFrameError,
-    PrepareRequest, PrepareRequestFrame, ProcessEnvironment, TerminalSize, WireSessionState,
-    MAX_PREPARE_UNESCAPE_BYTES,
+    PrepareRequest, PrepareRequestFrame, ProcessEnvironment, ShellCommand, TerminalSize,
+    WireSessionState, MAX_PREPARE_UNESCAPE_BYTES,
 };
 
 const COMMAND_CORE: ExtensionFeatures = ExtensionFeatures::from_bits(1 << 0);
@@ -105,6 +106,56 @@ fn login_capabilities_are_selected_from_both_offers() {
         unknown.select(base, None),
         Selection::Unavailable(ExtensionUnavailable::Unsupported)
     );
+}
+
+#[test]
+fn shell_prepare_requires_its_own_features_for_command_and_environment() {
+    let definition = shell::DEFINITION;
+    let lifetime = ShellFeatures::MANAGED_LIFETIME;
+    let supported = lifetime
+        .union(ShellFeatures::COMMAND)
+        .union(ShellFeatures::ENVIRONMENT);
+    let size = TerminalSize::new(80, 24).unwrap();
+    let plain =
+        PrepareRequest::managed_shell("alice", None, ProcessEnvironment::default(), size).unwrap();
+    let command = PrepareRequest::managed_shell(
+        "alice",
+        Some(ShellCommand::new("/bin/sh", &["guest-sh", "-i"]).unwrap()),
+        ProcessEnvironment::new([("COLORTERM", "truecolor")]).unwrap(),
+        size,
+    )
+    .unwrap();
+    let plain_offer = definition
+        .offer_for_prepare(supported.capabilities(), &plain)
+        .unwrap();
+    let command_offer = definition
+        .offer_for_prepare(supported.capabilities(), &command)
+        .unwrap();
+    assert_eq!(plain_offer.required(), lifetime.into_wire());
+    assert_eq!(command_offer.required(), supported.into_wire());
+
+    let base = FeatureSet::WORKER_PIDFD;
+    assert_eq!(
+        plain_offer.select(base, Some(supported.into_wire())),
+        Selection::Unavailable(ExtensionUnavailable::MissingDependencies)
+    );
+    let base = base.union(FeatureSet::MANAGED_EXECUTION);
+    let without_environment = lifetime.union(ShellFeatures::COMMAND);
+    assert_eq!(
+        command_offer.select(base, Some(without_environment.into_wire())),
+        Selection::Unavailable(ExtensionUnavailable::MissingFeatures)
+    );
+    let Selection::Selected(selected) =
+        plain_offer.select(base, Some(without_environment.into_wire()))
+    else {
+        panic!("plain shell requires neither command nor environment");
+    };
+    let mut wire = WireSessionState::after_hello(1);
+    assert!(!wire.allows_prepare(&plain));
+    wire.select_extension(2, selected).unwrap();
+    assert!(wire.allows_prepare(&plain));
+    assert!(!wire.allows_prepare(&command));
+    assert_eq!(LoginFeatures::selected(selected), None);
 }
 
 #[test]

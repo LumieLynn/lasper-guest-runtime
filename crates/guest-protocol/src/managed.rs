@@ -138,6 +138,7 @@ pub struct Status {
 pub enum ManagedKind {
     DetachedCommand,
     LoginSession,
+    ShellSession,
 }
 
 /// The execution timeout state exposed by a managed execution inspection.
@@ -290,6 +291,7 @@ pub enum InspectionDetails {
         execution_timeout: ExecutionTimeout,
     },
     LoginSession,
+    ShellSession,
 }
 
 /// Body of an Inspect response that found an execution.
@@ -304,7 +306,7 @@ impl Inspection {
     pub const fn prefix_len(kind: ManagedKind) -> usize {
         match kind {
             ManagedKind::DetachedCommand => COMMAND_INSPECTION_PREFIX_BYTES,
-            ManagedKind::LoginSession => STATUS_BYTES,
+            ManagedKind::LoginSession | ManagedKind::ShellSession => STATUS_BYTES,
         }
     }
 
@@ -317,7 +319,7 @@ impl Inspection {
                         .map_or(0, |command| command.as_bytes().len())
                     + EXECUTION_TIMEOUT_BYTES
             }
-            InspectionDetails::LoginSession => STATUS_BYTES,
+            InspectionDetails::LoginSession | InspectionDetails::ShellSession => STATUS_BYTES,
         }
     }
 
@@ -342,7 +344,8 @@ impl Inspection {
                 }
                 timeout.copy_from_slice(&execution_timeout.encode());
             }
-            (ManagedKind::LoginSession, InspectionDetails::LoginSession) => {}
+            (ManagedKind::LoginSession, InspectionDetails::LoginSession)
+            | (ManagedKind::ShellSession, InspectionDetails::ShellSession) => {}
             _ => return None,
         }
         status.copy_from_slice(&self.status.encode());
@@ -365,7 +368,7 @@ impl Inspection {
                 let (length, _) = CommandPreview::decode_header(&prefix[STATUS_BYTES..])?;
                 Some(prefix_length + length + EXECUTION_TIMEOUT_BYTES)
             }
-            ManagedKind::LoginSession => Some(prefix_length),
+            ManagedKind::LoginSession | ManagedKind::ShellSession => Some(prefix_length),
         }
     }
 
@@ -388,6 +391,7 @@ impl Inspection {
                 }
             }
             ManagedKind::LoginSession => InspectionDetails::LoginSession,
+            ManagedKind::ShellSession => InspectionDetails::ShellSession,
         };
         Some(Self { status, details })
     }
@@ -436,10 +440,12 @@ impl Status {
             Some(ExitReason::StartOutcomeUnknown) => 13,
             Some(ExitReason::SupervisorStopped) => 14,
             Some(ExitReason::ExecutionTimedOut) => 15,
+            Some(ExitReason::LaunchFailed) => 16,
         };
         bytes[25] = match self.kind {
             ManagedKind::DetachedCommand => 0,
             ManagedKind::LoginSession => 1,
+            ManagedKind::ShellSession => 2,
         };
         bytes
     }
@@ -453,6 +459,7 @@ impl Status {
             kind: match bytes[25] {
                 0 => ManagedKind::DetachedCommand,
                 1 => ManagedKind::LoginSession,
+                2 => ManagedKind::ShellSession,
                 _ => return None,
             },
             launch: match bytes[16] {
@@ -499,6 +506,7 @@ impl Status {
                 13 => Some(ExitReason::StartOutcomeUnknown),
                 14 => Some(ExitReason::SupervisorStopped),
                 15 => Some(ExitReason::ExecutionTimedOut),
+                16 => Some(ExitReason::LaunchFailed),
                 _ => return None,
             },
         })

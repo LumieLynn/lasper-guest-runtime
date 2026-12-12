@@ -24,6 +24,9 @@ impl Managed {
                 Some(CommandPreview::from_argv(argv).map_err(|_| GuardianError::InvalidStatus)?),
             ),
             GuestProcess::ManagedLogin => (ManagedKind::LoginSession, None),
+            GuestProcess::ManagedShell | GuestProcess::ManagedShellCommand(_) => {
+                (ManagedKind::ShellSession, None)
+            }
             GuestProcess::LoginShell => return Err(GuardianError::InvalidStatus),
         };
         Ok(Some(Self {

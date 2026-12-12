@@ -16,6 +16,8 @@ enum Field {
 enum ProcessKind {
     LoginShell,
     ManagedLogin,
+    ManagedShell,
+    ManagedShellCommand,
     Command,
 }
 
@@ -89,7 +91,7 @@ impl<'a> WirePrepareRequest<'a> {
         decoder.end().map_err(|_| PayloadCodecError::InvalidJson)?;
         let fields: &[&str] = if matches!(
             self.process,
-            Some(ProcessKind::LoginShell | ProcessKind::ManagedLogin)
+            Some(ProcessKind::LoginShell | ProcessKind::ManagedLogin | ProcessKind::ManagedShell)
         ) {
             &["execution", "process"]
         } else {
@@ -130,11 +132,23 @@ impl<'a> WirePrepareRequest<'a> {
         match self.process.ok_or(PayloadCodecError::InvalidJson)? {
             ProcessKind::LoginShell => output.process = GuestProcess::LoginShell,
             ProcessKind::ManagedLogin => output.process = GuestProcess::ManagedLogin,
-            ProcessKind::Command => {
-                if !matches!(output.process, GuestProcess::Command(_)) {
-                    output.process = GuestProcess::Command(CommandArgv::empty());
+            ProcessKind::ManagedShell => output.process = GuestProcess::ManagedShell,
+            kind @ (ProcessKind::Command | ProcessKind::ManagedShellCommand) => {
+                let shell = matches!(kind, ProcessKind::ManagedShellCommand);
+                if !matches!(
+                    (&output.process, shell),
+                    (GuestProcess::Command(_), false)
+                        | (GuestProcess::ManagedShellCommand(_), true)
+                ) {
+                    output.process = if shell {
+                        GuestProcess::ManagedShellCommand(ShellCommand(CommandArgv::empty()))
+                    } else {
+                        GuestProcess::Command(CommandArgv::empty())
+                    };
                 }
-                let GuestProcess::Command(argv) = &mut output.process else {
+                let (GuestProcess::Command(argv)
+                | GuestProcess::ManagedShellCommand(ShellCommand(argv))) = &mut output.process
+                else {
                     unreachable!()
                 };
                 argv.clear();
@@ -213,7 +227,13 @@ impl<'de: 'a, 'a> DeserializeSeed<'de> for ProcessSeed<'_, 'a> {
     fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
         decoder.deserialize_enum(
             "process",
-            &["login_shell", "managed_login", "command"],
+            &[
+                "login_shell",
+                "managed_login",
+                "managed_shell",
+                "managed_shell_command",
+                "command",
+            ],
             self,
         )
     }
@@ -223,15 +243,19 @@ impl<'de: 'a, 'a> Visitor<'de> for ProcessSeed<'_, 'a> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("login_shell, managed_login or a command")
+        formatter.write_str("a supported guest process kind")
     }
 
     fn visit_enum<A: EnumAccess<'de>>(self, access: A) -> Result<(), A::Error> {
         let (kind, variant) = access.variant::<ProcessKind>()?;
         self.0.process = Some(kind);
         match kind {
-            ProcessKind::LoginShell | ProcessKind::ManagedLogin => variant.unit_variant(),
-            ProcessKind::Command => variant.newtype_variant_seed(ArgvSeed(&mut self.0.argv)),
+            ProcessKind::LoginShell | ProcessKind::ManagedLogin | ProcessKind::ManagedShell => {
+                variant.unit_variant()
+            }
+            ProcessKind::Command | ProcessKind::ManagedShellCommand => {
+                variant.newtype_variant_seed(ArgvSeed(&mut self.0.argv))
+            }
         }
     }
 }

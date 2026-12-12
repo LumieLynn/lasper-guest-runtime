@@ -7,6 +7,8 @@
 mod detached;
 mod error;
 mod login;
+mod managed_shell;
+mod managed_terminal;
 mod management;
 mod options;
 mod request;
@@ -15,9 +17,11 @@ mod shell;
 
 pub use detached::{DetachedLaunchError, DetachedPreparation, DetachedStartError};
 pub use error::{PrepareCapacityError, PrepareError, RequestError};
-pub use login::{
-    LoginLauncherExit, LoginPreparation, LoginPrepareError, LoginSession, LoginSpec,
-    LoginStartError, LoginStartOutcome, LoginTerminal, LoginWaitError,
+pub use login::{LoginSpec, LoginTerminal};
+pub use managed_shell::{ShellProgram, ShellSpec};
+pub use managed_terminal::{
+    ManagedTerminalPreparation, ManagedTerminalPrepareError, ManagedTerminalSession,
+    ManagedTerminalStart, ManagedTerminalStartError, ManagedTerminalWaitError,
 };
 pub use management::{
     CommandPreview, ExecutionDetails, ExecutionInspection, ExecutionSummary, ExecutionTimeout,
@@ -26,7 +30,7 @@ pub use management::{
 pub use options::{ClientOptions, ClientTimeouts, StartOptions, DEFAULT_ENDPOINT};
 pub use request::{DetachedProcessSpec, ProcessSpec, Program, Stdio};
 pub use session::Session;
-pub use shell::{open_shell, ShellOpenError};
+pub use shell::{open_attached_shell, AttachedShellOpenError};
 
 use crate::{
     BrokerConnectError, BrokerConnection, BrokerSession, MachineTarget, NegotiatedHello, SessionIo,

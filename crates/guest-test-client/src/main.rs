@@ -8,9 +8,10 @@ mod terminal;
 
 use anyhow::{bail, Context, Result};
 use lasper_guest_host_transport::{
-    ClientOptions, DetachedProcessSpec, DetachedStartError, ExecutionId, GuestClient, LoginSpec,
-    LoginStartOutcome, LoginTerminal, MachineTarget, Prepared, ProcessSpec, Program, SessionIo,
-    StartOptions, StartOutcome, Stdio, StopOutcome,
+    ClientOptions, DetachedProcessSpec, DetachedStartError, ExecutionId, ExtensionUnavailable,
+    GuestClient, LoginSpec, LoginTerminal, MachineTarget, ManagedTerminalPreparation,
+    ManagedTerminalPrepareError, Prepared, ProcessSpec, Program, SessionIo, ShellProgram,
+    ShellSpec, StartOptions, StartOutcome, Stdio, StopOutcome, TerminalSize,
 };
 use session::SessionAction;
 use std::{collections::BTreeMap, sync::Arc};
@@ -33,23 +34,19 @@ async fn run(args: args::Args) -> Result<u8> {
         args::Invocation::Management(request) => run_management(&target, request).await,
         args::Invocation::Process(process) => run_process(&target, process).await,
         args::Invocation::Login => run_login(&target).await,
+        args::Invocation::Shell {
+            user,
+            program,
+            environment,
+        } => run_shell(&target, user, program, environment).await,
     }
 }
 
 async fn run_process(target: &args::Target, process: args::Process) -> Result<u8> {
-    let args::Process {
-        user,
-        program,
-        stdio,
-        execution_timeout,
-    } = process;
-    if stdio == args::Stdio::Detached {
-        let args::Program::Argv(argv) = program else {
-            bail!("detached execution requires a command");
-        };
-        return run_detached(target, user, argv, execution_timeout).await;
+    if process.stdio == args::Stdio::Detached {
+        return run_detached(target, process).await;
     }
-    let terminal_mode = stdio == args::Stdio::Terminal;
+    let terminal_mode = process.stdio == args::Stdio::Terminal;
     let mut stop = session::StopSignals::new(terminal_mode)?;
     let terminal = terminal_mode.then(terminal::Terminal::open).transpose()?;
     let options = StartOptions {
@@ -57,17 +54,27 @@ async fn run_process(target: &args::Target, process: args::Process) -> Result<u8
             .as_ref()
             .map(terminal::Terminal::size)
             .transpose()?,
-        execution_timeout,
+        execution_timeout: process.execution_timeout,
     };
-    let Prepared { mut session, io } = tokio::select! {
+    let spec = attached_process_spec(process, options.terminal_size)?;
+    let prepared = tokio::select! {
         biased;
         _ = stop.recv() => bail!("guest command cancelled before Start"),
         prepared = async {
             let client = connect(target).await?;
             let deadline = Instant::now() + Duration::from_secs(5);
-            prepare(&client, user, program, stdio, &options, deadline).await
+            Ok::<_, anyhow::Error>(client.prepare_with_start_options(spec, &options, deadline).await?)
         } => prepared?,
     };
+    run_attached(prepared, terminal.as_ref(), options, &mut stop).await
+}
+
+async fn run_attached(
+    Prepared { mut session, io }: Prepared,
+    terminal: Option<&terminal::Terminal>,
+    options: StartOptions,
+    stop: &mut session::StopSignals,
+) -> Result<u8> {
     // Check for a pending stop before polling Start, even when Prepare just succeeded.
     let start = tokio::select! {
         biased;
@@ -78,11 +85,7 @@ async fn run_process(target: &args::Target, process: args::Process) -> Result<u8
     let drain = async {
         match io {
             SessionIo::Terminal(pty) if accepted => {
-                terminal
-                    .as_ref()
-                    .context("missing host terminal")?
-                    .relay(pty)
-                    .await
+                terminal.context("missing host terminal")?.relay(pty).await
             }
             SessionIo::Terminal(mut pty) => {
                 output::copy(&mut pty, &mut tokio::io::stdout()).await?;
@@ -152,34 +155,109 @@ async fn run_login(target: &args::Target) -> Result<u8> {
     };
     let id = preparation.id();
     output::login_session(&mut std::io::stderr().lock(), id)?;
-    let start = tokio::select! {
+    run_managed_terminal(target, terminal, stop, preparation).await
+}
+
+async fn run_shell(
+    target: &args::Target,
+    user: String,
+    program: ShellProgram,
+    environment: BTreeMap<String, String>,
+) -> Result<u8> {
+    let mut stop = session::StopSignals::new(true)?;
+    let terminal = terminal::Terminal::open()?;
+    let size = terminal.size()?;
+    let spec = ShellSpec {
+        user,
+        program,
+        environment: with_terminal_environment(environment),
+        size,
+    };
+    let (client, deadline, result) = tokio::select! {
         biased;
-        _ = stop.recv() => bail!("login startup interrupted for execution {id}. Use session inspect with the same machine and socket"),
+        _ = stop.recv() => bail!("guest shell cancelled before Start"),
+        result = async {
+            let client = connect(target).await?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let preparation = client.prepare_shell(spec.clone(), deadline).await;
+            Ok::<_, anyhow::Error>((client, deadline, preparation))
+        } => result?,
+    };
+    let preparation = match result {
+        Ok(preparation) => preparation,
+        Err(error) => {
+            let (reason, spec) = attached_shell_fallback(spec, error)?;
+            output::shell_fallback(&mut std::io::stderr().lock(), reason)?;
+            let options = StartOptions {
+                terminal_size: Some(size),
+                ..Default::default()
+            };
+            let prepared = tokio::select! {
+                biased;
+                _ = stop.recv() => bail!("guest shell cancelled before Start"),
+                result = client.prepare_with_start_options(spec, &options, deadline) => result?,
+            };
+            return run_attached(prepared, Some(&terminal), options, &mut stop).await;
+        }
+    };
+    let id = preparation.id();
+    output::shell_session(&mut std::io::stderr().lock(), id)?;
+    run_managed_terminal(target, terminal, stop, preparation).await
+}
+
+async fn run_managed_terminal(
+    target: &args::Target,
+    terminal: terminal::Terminal,
+    mut stop: session::StopSignals,
+    preparation: ManagedTerminalPreparation,
+) -> Result<u8> {
+    let id = preparation.id();
+    let started = tokio::select! {
+        biased;
+        _ = stop.recv() => bail!("terminal startup interrupted for execution {id}. Use session inspect with the same machine and socket"),
         result = preparation.start(Instant::now() + Duration::from_secs(5)) => result?,
     };
-    let (session, pty, interactive) = match start {
-        LoginStartOutcome::Accepted { session, pty } => (session, pty, true),
-        LoginStartOutcome::Reported { session, pty, .. } => (session, pty, false),
-    };
+    let interactive = started.accepts_input();
     if interactive {
-        // The terminal relay can proceed if stderr closes after Start.
         let _ = output::login_connected(&mut std::io::stderr().lock(), &target.machine);
     }
     tokio::select! {
         _ = stop.recv() => Ok(128 + libc::SIGTERM as u8),
-        result = terminal.relay_login(pty, interactive, session.wait_for_launcher()) => match result? {
-            Some(launcher) => outcome::login_status(launcher),
+        result = terminal.relay_managed(started.pty, interactive, started.session.wait_for_primary()) => match result? {
+            Some(report) => outcome::terminal_status(report),
             None => Ok(0),
         },
     }
 }
 
-async fn run_detached(
-    target: &args::Target,
-    user: String,
-    argv: Vec<String>,
-    execution_timeout: Option<Duration>,
-) -> Result<u8> {
+fn attached_shell_fallback(
+    spec: ShellSpec,
+    error: ManagedTerminalPrepareError,
+) -> Result<(ExtensionUnavailable, ProcessSpec), ManagedTerminalPrepareError> {
+    // Unavailable is returned before Prepare; no execution can have started.
+    let ManagedTerminalPrepareError::Unavailable(reason) = error else {
+        return Err(error);
+    };
+    let program = match spec.program {
+        ShellProgram::AccountShell => Program::LoginShell,
+        // The CLI already puts the executable path in argv[0].
+        ShellProgram::Command { argv, .. } => Program::Argv(argv),
+    };
+    Ok((
+        reason,
+        ProcessSpec {
+            user: spec.user,
+            program,
+            stdio: Stdio::Terminal { size: spec.size },
+            environment: spec.environment,
+        },
+    ))
+}
+
+async fn run_detached(target: &args::Target, process: args::Process) -> Result<u8> {
+    let args::Program::Argv(argv) = process.program else {
+        bail!("detached execution requires a command");
+    };
     let mut stop = session::StopSignals::new(false)?;
     let (client, preparation) = tokio::select! {
         biased;
@@ -188,10 +266,10 @@ async fn run_detached(
             let client = connect(target).await?;
             let preparation = client.prepare_detached(
                 DetachedProcessSpec {
-                    user,
+                    user: process.user,
                     argv,
-                    environment: BTreeMap::new(),
-                    execution_timeout,
+                    environment: process.environment,
+                    execution_timeout: process.execution_timeout,
                 },
                 Instant::now() + Duration::from_secs(5),
             ).await?;
@@ -261,40 +339,39 @@ async fn connect(target_options: &args::Target) -> Result<GuestClient> {
     )?)
 }
 
-async fn prepare(
-    client: &GuestClient,
-    user: String,
-    program: args::Program,
-    stdio: args::Stdio,
-    options: &StartOptions,
-    deadline: Instant,
-) -> Result<Prepared> {
-    let stdio = match (stdio, options.terminal_size) {
-        (args::Stdio::Terminal, Some(size)) => Stdio::Terminal { size },
-        (args::Stdio::Piped, None) => Stdio::Piped,
+fn attached_process_spec(
+    process: args::Process,
+    terminal_size: Option<TerminalSize>,
+) -> Result<ProcessSpec> {
+    let (stdio, environment) = match (process.stdio, terminal_size) {
+        (args::Stdio::Terminal, Some(size)) => (
+            Stdio::Terminal { size },
+            with_terminal_environment(process.environment),
+        ),
+        (args::Stdio::Piped, None) => (Stdio::Piped, process.environment),
         _ => bail!("execution mode and host terminal do not match"),
     };
-    let program = match program {
+    let program = match process.program {
         args::Program::Argv(argv) => Program::Argv(argv),
         args::Program::LoginShell => Program::LoginShell,
     };
-    let environment = match stdio {
-        Stdio::Terminal { .. } => ["TERM", "COLORTERM", "NO_COLOR"]
-            .into_iter()
-            .filter_map(|name| Some((name.into(), std::env::var(name).ok()?)))
-            .collect(),
-        Stdio::Piped => BTreeMap::new(),
-    };
-    let spec = ProcessSpec {
-        user,
+    Ok(ProcessSpec {
+        user: process.user,
         program,
         stdio,
         environment,
-    };
-    let prepared = client
-        .prepare_with_start_options(spec, options, deadline)
-        .await?;
-    Ok(prepared)
+    })
+}
+
+fn with_terminal_environment(
+    mut environment: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    for name in ["TERM", "COLORTERM", "NO_COLOR"] {
+        if let Ok(value) = std::env::var(name) {
+            environment.entry(name.into()).or_insert(value);
+        }
+    }
+    environment
 }
 
 async fn report_detached_launch(client: &GuestClient, id: ExecutionId) -> Result<u8> {
@@ -311,3 +388,7 @@ async fn report_detached_launch(client: &GuestClient, id: ExecutionId) -> Result
         .with_context(|| format!("failed to write ID for started execution {id}"))?;
     Ok(0)
 }
+
+#[cfg(test)]
+#[path = "../tests/shell.rs"]
+mod shell_tests;

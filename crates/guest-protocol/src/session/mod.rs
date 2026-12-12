@@ -22,10 +22,10 @@ pub use prepare::{
     CommandArgv, EnvironmentEntry, ExecutionKind, GuestProcess, PreparationId,
     PrepareDecodeStorage, PrepareFrameError, PrepareReady, PrepareReadyDescriptorRole,
     PrepareReadyFrame, PrepareRequest, PrepareRequestField, PrepareRequestFrame,
-    ProcessEnvironment, TerminalSize, MAX_COMMAND_ARGUMENTS, MAX_COMMAND_ARGUMENT_BYTES,
-    MAX_COMMAND_TOTAL_BYTES, MAX_DEFAULT_PROCESS_ENVIRONMENT_BYTES, MAX_GUEST_USER_NAME_BYTES,
-    MAX_PREPARED_LEASE_MS, MAX_PREPARE_UNESCAPE_BYTES, MAX_PROCESS_ENVIRONMENT_BYTES,
-    MAX_PROCESS_ENVIRONMENT_ENTRIES,
+    ProcessEnvironment, ShellCommand, TerminalSize, MAX_COMMAND_ARGUMENTS,
+    MAX_COMMAND_ARGUMENT_BYTES, MAX_COMMAND_TOTAL_BYTES, MAX_DEFAULT_PROCESS_ENVIRONMENT_BYTES,
+    MAX_GUEST_USER_NAME_BYTES, MAX_PREPARED_LEASE_MS, MAX_PREPARE_UNESCAPE_BYTES,
+    MAX_PROCESS_ENVIRONMENT_BYTES, MAX_PROCESS_ENVIRONMENT_ENTRIES,
 };
 pub use start::{StartAcceptedFrame, StartFrame, StartRequest, MAX_EXECUTION_TIMEOUT_MS};
 pub use state::{WireReply, WireSessionError, WireSessionPhase, WireSessionState};

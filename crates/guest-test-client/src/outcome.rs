@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use lasper_guest_host_transport::{
     Completion, DetachedLaunchError, ExecutionStatus, ExitReason, ExitReport, ExitStatus,
-    LoginLauncherExit, LoginStartError, StartSubmission,
+    StartSubmission,
 };
 
 #[derive(Debug)]
@@ -25,13 +25,6 @@ pub fn error_status(error: &anyhow::Error) -> u8 {
         .map(|failure| failure.0)
         .or_else(|| match error.downcast_ref::<DetachedLaunchError>() {
             Some(DetachedLaunchError::ExecFailed(errno)) => Some(*errno),
-            _ => None,
-        })
-        .or_else(|| match error.downcast_ref::<LoginStartError>() {
-            Some(LoginStartError::LaunchFailed { report, .. }) => match report.execution() {
-                ExecutionStatus::Failed { errno } => Some(errno),
-                _ => None,
-            },
             _ => None,
         });
     match exec_errno {
@@ -68,11 +61,13 @@ pub fn completion_status(completion: Completion) -> Result<u8> {
     )
 }
 
-pub fn login_status(launcher: LoginLauncherExit) -> Result<u8> {
-    if launcher.reason == ExitReason::WorkerExited {
-        return Ok(status_code(launcher.status));
+pub fn terminal_status(report: ExitReport) -> Result<u8> {
+    if report.reason() == ExitReason::WorkerExited {
+        if let Some(status) = report.exit() {
+            return Ok(status_code(status));
+        }
     }
-    Err(exit_error(launcher.reason, launcher.execution, launcher))
+    Err(exit_error(report.reason(), report.execution(), report))
 }
 
 fn exit_status(report: ExitReport) -> Result<u8> {
@@ -103,6 +98,7 @@ fn exit_error(
         ExitReason::BrokerExited => "guest broker exited",
         ExitReason::WorkerExitedBeforeStart => "guest worker exited before Start",
         ExitReason::ExecFailed => "guest command could not be executed",
+        ExitReason::LaunchFailed => "guest shell session could not be opened",
         ExitReason::StartOutcomeUnknown => "guest command start outcome is unknown",
         ExitReason::SupervisorStopped => "guest session supervisor was stopped",
         ExitReason::ExecutionTimedOut => "guest command exceeded its execution deadline",

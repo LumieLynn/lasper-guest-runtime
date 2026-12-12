@@ -11,7 +11,7 @@ use tokio::time::Instant;
 /// Do not write to `pty`; drain it concurrently with `session.close()`.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // The error transfers both owners to its caller.
-pub enum ShellOpenError {
+pub enum AttachedShellOpenError {
     Prepare(PrepareError),
     Start {
         outcome: Result<StartOutcome, StartError>,
@@ -21,12 +21,12 @@ pub enum ShellOpenError {
 }
 
 #[allow(clippy::result_large_err)] // Preserve the Session and PTY for diagnostic draining.
-pub async fn open_shell(
+pub async fn open_attached_shell(
     client: &GuestClient,
     user: String,
     size: TerminalSize,
     environment: BTreeMap<String, String>,
-) -> Result<(Session, crate::PtyMaster), ShellOpenError> {
+) -> Result<(Session, crate::PtyMaster), AttachedShellOpenError> {
     let Prepared { mut session, io } = client
         .prepare(
             ProcessSpec {
@@ -38,7 +38,7 @@ pub async fn open_shell(
             Instant::now() + client.options.timeouts.prepare,
         )
         .await
-        .map_err(ShellOpenError::Prepare)?;
+        .map_err(AttachedShellOpenError::Prepare)?;
     let SessionIo::Terminal(pty) = io else {
         unreachable!("Terminal Ready supplies a PTY");
     };
@@ -50,7 +50,7 @@ pub async fn open_shell(
         .await;
     match outcome {
         Ok(StartOutcome::Accepted) => Ok((session, pty)),
-        outcome => Err(ShellOpenError::Start {
+        outcome => Err(AttachedShellOpenError::Start {
             outcome,
             session,
             pty,

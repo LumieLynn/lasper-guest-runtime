@@ -55,7 +55,7 @@ impl PtyMaster {
         Fd::new(fd, ReadEio::PtyEof).map(Self)
     }
 
-    pub(crate) fn for_login(fd: OwnedFd) -> io::Result<Self> {
+    pub(crate) fn for_managed_terminal(fd: OwnedFd) -> io::Result<Self> {
         Fd::new(fd, ReadEio::Error).map(Self)
     }
 

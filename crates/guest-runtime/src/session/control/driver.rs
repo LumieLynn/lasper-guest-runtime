@@ -1,6 +1,6 @@
 use core::task::Poll;
 use lasper_guest_protocol::{
-    CleanupStatus, ErrorFrame, ExitFrame, ExitReport, GuestErrorCode, GuestOperation, GuestProcess,
+    CleanupStatus, ErrorFrame, ExitFrame, ExitReport, GuestErrorCode, GuestOperation,
     PreparationId, PrepareRequestFrame, WireSessionPhase, CONTROL_FRAME_HEADER_BYTES,
 };
 
@@ -166,7 +166,7 @@ impl ControlLoop<'_, '_> {
             // A reply write may have discovered the disconnect in this turn.
             // Take over before sleeping, even if no child event is pending.
             if !self.context.connection().can_continue() {
-                if let Some(master) = guardian.login_terminal() {
+                if let Some(master) = guardian.managed_terminal() {
                     self.drain_terminal(master, now);
                 }
             }
@@ -326,8 +326,8 @@ impl ControlLoop<'_, '_> {
     ) -> Result<bool, GuardianError> {
         let report = if guardian.completed_ready().is_none() {
             None
-        } else if matches!(self.request.request().process(), GuestProcess::ManagedLogin) {
-            reports.login_exit_report()?
+        } else if self.request.request().has_managed_terminal() {
+            reports.terminal_exit_report()?
         } else {
             reports.exit_report()?
         };
@@ -504,7 +504,9 @@ impl ControlLoop<'_, '_> {
             // until the retry deadline so login's reopen does not spin the loop.
             TerminalDrain::Draining { retry_at: Some(at) } if now < at => (-1, Some(at)),
             TerminalDrain::Draining { .. } => (
-                guardian.login_terminal().map_or(-1, linux::Descriptor::raw),
+                guardian
+                    .managed_terminal()
+                    .map_or(-1, linux::Descriptor::raw),
                 None,
             ),
             TerminalDrain::Attached | TerminalDrain::Unavailable => (-1, None),

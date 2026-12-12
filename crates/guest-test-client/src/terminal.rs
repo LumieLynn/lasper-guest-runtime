@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use lasper_guest_host_transport::{LoginLauncherExit, LoginWaitError, PtyMaster, TerminalSize};
+use lasper_guest_host_transport::{PtyMaster, TerminalSize};
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
@@ -75,12 +75,12 @@ impl Terminal {
     }
 
     /// Returns the launcher observation, or None after a local detach.
-    pub async fn relay_login(
+    pub async fn relay_managed<T, E: Into<anyhow::Error>>(
         &self,
         master: PtyMaster,
         interactive: bool,
-        launcher: impl Future<Output = Result<LoginLauncherExit, LoginWaitError>>,
-    ) -> Result<Option<LoginLauncherExit>> {
+        primary: impl Future<Output = Result<T, E>>,
+    ) -> Result<Option<T>> {
         let _restore = self.raw_mode()?;
         let host = Fd::new(self.file.try_clone()?.into())?;
         let mut resize = signal(SignalKind::window_change())?;
@@ -92,19 +92,19 @@ impl Terminal {
         let launcher_done = Notify::new();
         let input = login_input(&mut host_read, &mut guest_write);
         let output = login_output(&mut guest_read, &mut host_write, &launcher_done);
-        tokio::pin!(input, output, launcher);
+        tokio::pin!(input, output, primary);
         loop {
             tokio::select! {
                 biased;
-                result = &mut launcher => {
+                result = &mut primary => {
                     launcher_done.notify_one();
                     if let Ok(drained) = timeout(LOGOUT_DRAIN, &mut output).await {
                         drained?;
                     }
-                    return Ok(Some(result?));
+                    return result.map(Some).map_err(Into::into);
                 }
                 result = &mut input, if interactive => { result?; return Ok(None); }
-                result = &mut output => { result?; return Ok(Some(launcher.await?)); }
+                result = &mut output => { result?; return primary.await.map(Some).map_err(Into::into); }
                 _ = resize.recv(), if interactive => master.resize(self.size()?)?,
             }
         }

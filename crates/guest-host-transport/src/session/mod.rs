@@ -99,13 +99,13 @@ struct PreparedSession {
     launcher_exit: Option<Arc<LauncherExit>>,
 }
 
-/// A login's first reported launcher exit is independent of later tree reports.
+/// The terminal's primary result is independent of later tree reports.
 #[derive(Default)]
 pub(crate) struct LauncherExit(OnceLock<ExitReport>);
 
 impl LauncherExit {
     pub(crate) fn record(&self, report: ExitReport) {
-        if report.exit().is_some() {
+        if report.exit().is_some() || report.is_final() {
             let _ = self.0.set(report);
         }
     }
@@ -298,7 +298,7 @@ impl BrokerSession {
     pub(crate) fn launcher_exit(&self) -> &LauncherExit {
         self.launcher_exit
             .as_deref()
-            .expect("managed login records launcher exit")
+            .expect("managed terminals record the primary result")
     }
 
     /// Intermediate updates may be skipped. If this returns DriverStopped,
