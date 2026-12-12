@@ -60,30 +60,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86_64, aarch64]
+        variant: [standard, network-ipv4, pam-shell, pam-shell-network-ipv4]
         include:
           - arch: x86_64
             target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
-            variant: standard
-            build-alias: build-guest-runtime-x86-64
+            alias: build-guest-runtime-x86-64
           - arch: aarch64
             target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-            variant: standard
-            build-alias: build-guest-runtime-aarch64
-          - arch: x86_64
-            target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-            variant: network-ipv4
-            build-alias: build-guest-runtime-x86-64-network-ipv4
-          - arch: aarch64
-            target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-            variant: network-ipv4
-            build-alias: build-guest-runtime-aarch64-network-ipv4
+            alias: build-guest-runtime-aarch64
+          - variant: standard
+            features: ''
+          - variant: network-ipv4
+            features: lasper-guest-runtime/network-ipv4
+          - variant: pam-shell
+            features: lasper-guest-runtime/pam-shell
+          - variant: pam-shell-network-ipv4
+            features: lasper-guest-runtime/pam-shell lasper-guest-runtime/network-ipv4
     env:
       RUNTIME_BINARY: target/${{ matrix.target }}/guest-runtime/lasper-guest-runtime
-      RUNTIME_FEATURES: ${{ matrix.variant == 'network-ipv4' && 'lasper-guest-runtime/network-ipv4' || '' }}
+      RUNTIME_FEATURES: ${{ matrix.features }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
@@ -98,17 +96,30 @@ jobs:
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Install IPv4 test dependencies
-        if: matrix.variant == 'network-ipv4'
+      - name: Install Zig for both PAM executors
+        if: contains(matrix.variant, 'pam-shell')
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.15.2'
+      - name: Install runtime test dependencies
+        if: matrix.variant != 'standard'
+        shell: bash
         run: |
+          packages=()
+          if [[ "$RUNTIME_FEATURES" == *pam-shell* ]]; then
+            packages+=(binutils libpam0g-dev libpam-modules)
+          fi
+          if [[ "$RUNTIME_FEATURES" == *network-ipv4* ]]; then
+            packages+=(iproute2 iputils-ping mount python3 util-linux)
+          fi
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping mount python3 util-linux
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
       - name: Test workspace with unified features
         run: cargo test --workspace --features "$RUNTIME_FEATURES" --locked
-      - name: Lint the IPv4 runtime and its test targets
-        if: matrix.variant == 'network-ipv4'
+      - name: Lint the runtime variant and its test targets
+        if: matrix.variant != 'standard'
         run: >-
-          cargo clippy -p lasper-guest-runtime --all-targets --features network-ipv4
+          cargo clippy -p lasper-guest-runtime --all-targets --features "$RUNTIME_FEATURES"
           --locked -- -D warnings
       - name: Verify worker identity across user namespaces
         run: >-
@@ -137,7 +148,7 @@ jobs:
           --locked
           -- -D warnings
       - name: Build static guest runtime
-        run: cargo ${{ matrix.build-alias }}
+        run: cargo ${{ matrix.alias }}${{ matrix.variant != 'standard' && format('-{0}', matrix.variant) || '' }}
       - name: Verify static ELF layout, identity and CLI
         run: .github/scripts/verify-guest-runtime.sh ${{ matrix.target }} --run
       - name: Verify ELF entry and relocation protection
@@ -162,10 +173,15 @@ jobs:
         run: >-
           cargo test -p lasper-guest-runtime --test wrapper --features "$RUNTIME_FEATURES" --locked
           -- --sudo --pid1 --binary "$RUNTIME_BINARY"
-      - name: Verify host0 IPv4 and DHCPv4 in network namespaces
-        if: matrix.variant == 'network-ipv4'
+      - name: Verify PAM shell account checks, launch and teardown as root
+        if: contains(matrix.variant, 'pam-shell')
         run: >-
-          cargo test -p lasper-guest-runtime --features network-ipv4 --test network-ipv4 --locked
+          cargo test -p lasper-guest-runtime --test wrapper --features "$RUNTIME_FEATURES" --locked
+          -- --sudo --pam-shell --binary "$RUNTIME_BINARY"
+      - name: Verify host0 IPv4 and DHCPv4 in network namespaces
+        if: contains(matrix.variant, 'network-ipv4')
+        run: >-
+          cargo test -p lasper-guest-runtime --features "$RUNTIME_FEATURES" --test network-ipv4 --locked
           -- --sudo --binary "$RUNTIME_BINARY"
       - name: Build and smoke-test the static host client
         if: matrix.variant == 'standard'
