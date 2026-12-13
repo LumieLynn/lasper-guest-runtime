@@ -201,8 +201,8 @@ jobs:
           "$client" exec --help
           "$client" shell --help
           "$client" login --help
-      - name: Package verified binaries
-        if: matrix.variant == 'standard' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Package verified binaries and check bundled documentation
+        if: matrix.variant == 'standard'
         run: >-
           bash .github/scripts/package-release.sh
           ${{ matrix.target }} "${{ github.sha }}" "${{ runner.temp }}/release"

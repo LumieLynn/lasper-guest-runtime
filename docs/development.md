@@ -157,7 +157,7 @@ cargo test -p lasper-guest-runtime --test wrapper --features pam-shell --locked 
 | `pam-shell` | Yes | Yes | — |
 | `pam-shell-network-ipv4` | Yes | Yes | Yes |
 
-Both PAM variants check the two embedded ELFs at build time. The wrapper fixture exercises the runner's glibc and Linux-PAM. Testing the musl path end to end requires a musl guest with PAM. Only standard builds on `main` produce release archives.
+Both PAM variants check the two embedded ELFs at build time. The wrapper fixture exercises the runner's glibc and Linux-PAM. Testing the musl path end to end requires a musl guest with PAM. CI packages the standard build and checks local file links in the bundled guides on both architectures. Only pushes to `main` upload the archives as workflow artifacts. GitHub Releases are published manually.
 
 ## Verifying ELF layout and packaging releases
 
