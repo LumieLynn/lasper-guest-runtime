@@ -37,7 +37,7 @@ If the guest already manages `host0`, leave the built-in client disabled or excl
 
 ## Building and enabling `network-ipv4`
 
-Prebuilt releases include the standard runtime. Follow [Building the binaries](development.md#building-the-binaries) in `docs/development.md` and choose the `-network-ipv4` or `-pam-shell-network-ipv4` alias for your architecture.
+Choose the [release archive](getting-started.md#from-a-release-archive) ending in `-network-ipv4.tar.gz` for your architecture. If you also need managed PAM shells, choose `-pam-shell-network-ipv4.tar.gz`. For a source build, see [Building the binaries](development.md#building-the-binaries).
 
 The broker starts its IPv4 client only when the build includes `network-ipv4` and the environment contains `container=systemd-nspawn`. The [runtime entry](runtime.md#starting-modes) determines how to enable the client.
 

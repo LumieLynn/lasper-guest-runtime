@@ -14,7 +14,16 @@ Prepare a disposable directory copy of a non-systemd rootfs matching your host a
 
 ### From a release archive
 
-The examples use the `v0.1.0-preview.3` client and runtime. The standard archive supports `exec -d` and `session` in all startup modes. The automatic wrapper also enables `login`. With this build, `shell` opens an attached shell. For a managed PAM shell, use a [source build](#from-a-source-checkout) with `pam-shell`.
+Choose an archive and its matching `.sha256` file from [GitHub Releases](https://github.com/LumieLynn/lasper-guest-runtime/releases). The table shows the `v0.1.0-preview.3` archives for `x86_64`. On `aarch64`, replace `x86_64` in the filename with `aarch64`.
+
+| Archive | Managed PAM shell | Built-in IPv4 client |
+| --- | --- | --- |
+| `lasper-guest-runtime-linux-x86_64.tar.gz` | No | No |
+| `lasper-guest-runtime-linux-x86_64-network-ipv4.tar.gz` | No | Yes |
+| `lasper-guest-runtime-linux-x86_64-pam-shell.tar.gz` | Yes | No |
+| `lasper-guest-runtime-linux-x86_64-pam-shell-network-ipv4.tar.gz` | Yes | Yes |
+
+All four variants support `exec -d` and `session` in every startup mode. The automatic wrapper also enables `login`. For a managed `shell`, choose a PAM variant and use the automatic wrapper with a guest that provides Linux-PAM. If the guest already manages `host0`, choose a variant without the built-in IPv4 client.
 
 From the extracted directory, set the paths to both binaries, the diagnostic script, and your test rootfs.
 

@@ -2,9 +2,10 @@
 
 set -euo pipefail
 
-target=${1:?usage: package-release.sh TARGET REVISION OUTPUT_DIR}
+target=${1:?usage: package-release.sh TARGET REVISION OUTPUT_DIR [VARIANT]}
 revision=${2:?missing commit revision}
 output=${3:?missing output directory}
+variant=${4-standard}
 
 case "$target" in
   x86_64-unknown-linux-musl | aarch64-unknown-linux-musl) ;;
@@ -12,6 +13,11 @@ case "$target" in
 esac
 
 name="lasper-guest-runtime-linux-${target%%-*}"
+case "$variant" in
+  standard) ;;
+  network-ipv4 | pam-shell | pam-shell-network-ipv4) name+="-$variant" ;;
+  *) echo "Unsupported runtime variant: $variant" >&2; exit 64 ;;
+esac
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$output" "$stage/$name/docs"
@@ -30,10 +36,10 @@ for guide in docs/*.md; do
 done
 printf '%s\n' "$revision" > "$stage/$name/REVISION"
 
-cat > "$stage/$name/README.md" <<'EOF'
-# Lasper Guest Runtime Bundle
+printf '# Lasper Guest Runtime Bundle (%s)\n' "$variant" > "$stage/$name/README.md"
+cat >> "$stage/$name/README.md" <<'EOF'
 
-This archive contains the standard guest runtime, the host test client, and offline user guides. The runtime supports attached shells, detached commands, and interactive login through the automatic wrapper. With this build, `shell` falls back to attached execution. Build from source for managed PAM shells or the built-in `host0` DHCPv4 client.
+All variants support attached shells, detached commands and interactive login through the automatic wrapper. See [Choosing an archive](docs/getting-started.md#from-a-release-archive) for the optional features included in this build.
 
 | Path | Description |
 | --- | --- |

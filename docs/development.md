@@ -157,7 +157,7 @@ cargo test -p lasper-guest-runtime --test wrapper --features pam-shell --locked 
 | `pam-shell` | Yes | Yes | — |
 | `pam-shell-network-ipv4` | Yes | Yes | Yes |
 
-Both PAM variants check the two embedded ELFs at build time. The wrapper fixture exercises the runner's glibc and Linux-PAM. Testing the musl path end to end requires a musl guest with PAM. CI packages the standard build and checks local file links in the bundled guides on both architectures. Only pushes to `main` upload the archives as workflow artifacts. GitHub Releases are published manually.
+Both PAM variants check the two embedded ELFs at build time. The wrapper fixture exercises the runner's glibc and Linux-PAM. Testing the musl path end to end requires a musl guest with PAM. CI packages all four variants on both architectures and checks local file links in the bundled guides. Only pushes to `main` upload the eight archives and their checksums as workflow artifacts. GitHub Releases are published manually.
 
 ## Verifying ELF layout and packaging releases
 
@@ -167,10 +167,15 @@ Both PAM variants check the two embedded ELFs at build time. The wrapper fixture
 .github/scripts/verify-guest-runtime.sh x86_64-unknown-linux-musl --run
 ```
 
-To assemble a release `.tar.gz` and `.sha256` locally after building both the standard static guest runtime and the musl release `lasper-guest-test-client`, invoke [`.github/scripts/package-release.sh`](../.github/scripts/package-release.sh).
+To assemble a release `.tar.gz` and `.sha256` locally, build the musl release client and package each runtime immediately after building it. All variants share the same binary path. The final argument to [`.github/scripts/package-release.sh`](../.github/scripts/package-release.sh) labels the current binary and defaults to `standard`.
 
 ```sh
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+cargo build -p lasper-guest-test-client --release --locked --target x86_64-unknown-linux-musl
+cargo build-guest-runtime-x86-64
 bash .github/scripts/package-release.sh x86_64-unknown-linux-musl "$(git rev-parse HEAD)" target/dist
+cargo build-guest-runtime-x86-64-network-ipv4
+bash .github/scripts/package-release.sh x86_64-unknown-linux-musl "$(git rev-parse HEAD)" target/dist network-ipv4
 ```
 
 ## Runtime design constraints

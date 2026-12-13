@@ -14,15 +14,15 @@ The guest rootfs must match the guest binary's architecture (`x86_64` or `aarch6
 
 This guide covers `v0.1.0-preview.3`. Follow [Getting Started](docs/getting-started.md) to run a command in a disposable container, open a shell, and inspect a detached execution from a second client.
 
-The standard build includes detached commands and interactive login. For managed PAM shells or automatic IPv4 configuration on `host0`, follow [Building the binaries](docs/development.md#building-the-binaries) and choose the corresponding runtime variant.
+All builds include detached commands and interactive login. [Choose a release archive](docs/getting-started.md#from-a-release-archive) with managed PAM shells, automatic IPv4 configuration on `host0`, both features or neither. To build from source, see [Building the binaries](docs/development.md#building-the-binaries).
 
 ### Download
 
-Prebuilt Linux archives for `x86_64` and `aarch64` are published on [GitHub Releases](https://github.com/LumieLynn/lasper-guest-runtime/releases) and attached as workflow artifacts on successful [`main` CI runs](https://github.com/LumieLynn/lasper-guest-runtime/actions/workflows/ci.yml?query=branch%3Amain). Each archive includes the standard static guest runtime, the host test client, and `collect-diagnostics.sh`.
+Prebuilt Linux archives for `x86_64` and `aarch64` are published on [GitHub Releases](https://github.com/LumieLynn/lasper-guest-runtime/releases) and attached as workflow artifacts on successful [`main` CI runs](https://github.com/LumieLynn/lasper-guest-runtime/actions/workflows/ci.yml?query=branch%3Amain). Each archive includes the selected guest runtime, the host test client, `collect-diagnostics.sh` and the offline guides.
 
 `v0.1.0-preview.1` and `v0.1.0-preview.2` lack detached execution, managed login, PAM shell sessions, and the `session` command. See [Release compatibility](docs/compatibility.md#release-compatibility) when upgrading the client and runtime separately.
 
-Verify the checksum and extract the archive from your download directory. The commands below use `x86_64`.
+Download the archive and its `.sha256` file. The commands below verify and extract the standard `x86_64` build.
 
 ```sh
 sha256sum -c lasper-guest-runtime-linux-x86_64.tar.gz.sha256

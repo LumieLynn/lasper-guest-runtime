@@ -184,7 +184,6 @@ jobs:
           cargo test -p lasper-guest-runtime --features "$RUNTIME_FEATURES" --test network-ipv4 --locked
           -- --sudo --binary "$RUNTIME_BINARY"
       - name: Build and smoke-test the static host client
-        if: matrix.variant == 'standard'
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
@@ -202,15 +201,14 @@ jobs:
           "$client" shell --help
           "$client" login --help
       - name: Package verified binaries and check bundled documentation
-        if: matrix.variant == 'standard'
         run: >-
           bash .github/scripts/package-release.sh
-          ${{ matrix.target }} "${{ github.sha }}" "${{ runner.temp }}/release"
+          ${{ matrix.target }} "${{ github.sha }}" "${{ runner.temp }}/release" ${{ matrix.variant }}
       - name: Upload Linux bundle
-        if: matrix.variant == 'standard' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
-          name: lasper-guest-runtime-linux-${{ matrix.arch }}
+          name: lasper-guest-runtime-linux-${{ matrix.arch }}${{ matrix.variant != 'standard' && format('-{0}', matrix.variant) || '' }}
           path: ${{ runner.temp }}/release/*
           if-no-files-found: error
           compression-level: 0
