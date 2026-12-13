@@ -40,7 +40,7 @@ enum Action {
     /// List, inspect or stop managed executions
     Session {
         #[command(flatten)]
-        target: AccountTarget,
+        target: Target,
         #[command(subcommand)]
         operation: Management,
     },
@@ -262,9 +262,7 @@ impl Args {
                 }),
             ),
             Action::Login(target) => (target, Invocation::Login),
-            Action::Session { target, operation } => {
-                (target.target, Invocation::Management(operation))
-            }
+            Action::Session { target, operation } => (target, Invocation::Management(operation)),
         };
         Ok(Self { target, invocation })
     }
