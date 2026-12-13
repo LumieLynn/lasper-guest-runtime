@@ -1,73 +1,26 @@
 # Lasper Guest Runtime
 
-Lasper Guest Runtime provides command execution and interactive shells for `systemd-nspawn` containers whose root filesystems do not use `systemd`, such as Alpine, Void, Devuan, Slackware, Gentoo OpenRC, and BusyBox images. Standard tools like `machinectl shell` and `systemd-run -M` require `systemd` and D-Bus inside the container, while calling `setns()` from a host service weakens namespace isolation and is unsafe in multithreaded processes.
+Lasper Guest Runtime lets host applications run commands, open interactive shells, and manage process trees inside `systemd-nspawn` containers. It supports guest images such as Alpine, Void, Devuan, Slackware, and Gentoo OpenRC without requiring `systemd` or D-Bus inside the container. The host application stays in its own namespaces.
 
-Lasper Guest Runtime avoids both tradeoffs by splitting execution across a minimal guest runtime and a host-side transport library. Inside the container, `lasper-guest-runtime` is a freestanding `no_std` static Linux PIE with no dependency on libc, a dynamic loader, D-Bus, or systemd. It can run directly as a session broker, wrap an explicit foreground command, or interpose on `Boot=yes` startup so the image's original `/sbin/init` continues as PID 1. When compiled with the optional `network-ipv4` feature, the broker also supervises a built-in DHCPv4 client on `host0` to replace the role `systemd-networkd` normally plays inside systemd guests.
-
-On the host, `lasper-guest-host-transport` stays in the host's own namespaces throughout every connection. It queries `systemd-machined` over D-Bus to pin the registered container leader by `pidfd` and verify its hosting unit cgroup, resolves the guest socket safely inside the container root via `openat2` (`RESOLVE_IN_ROOT`), and verifies both the broker and each prepared worker against kernel socket credentials and `pidfd`s.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    subgraph Host["Linux Host (stays in host namespaces)"]
-        App["Host caller / lasper-guest-test-client"]
-        Transport["lasper-guest-host-transport"]
-        Machined["systemd-machined & systemd (D-Bus)"]
-        App --> Transport
-        Transport -. "verify LeaderPIDFDId & unit cgroup" .-> Machined
-    end
-
-    subgraph Guest["systemd-nspawn Container (non-systemd rootfs)"]
-        Init["/sbin/init or wrapped payload (PID 1)"]
-        Broker["lasper-guest-runtime broker"]
-        Guardian["guardian (1 per session)"]
-        Worker["worker -> target command / login shell"]
-        Net["host0 DHCPv4 client (optional)"]
-
-        Init -. "forked before execve" .- Broker
-        Broker --> Guardian
-        Guardian --> Worker
-        Broker -. "network-ipv4 feature" .-> Net
-    end
-
-    Transport == "AF_UNIX control + SCM_RIGHTS (PTY/pipes, worker pidfd, identity socket)" ==> Guardian
-```
+A single static executable runs inside the guest. It can serve commands directly, run alongside a foreground program, or start the broker before handing PID 1 to the image's `/sbin/init`. All three modes support attached commands, account shells, and detached commands. The [automatic wrapper](docs/runtime.md#starting-modes) also supports interactive login through the guest's `/bin/login`. Optional builds add PAM sessions for a host-selected account, automatic IPv4 configuration on `host0`, or both.
 
 ## System requirements
 
-The host must run `x86_64` or `aarch64` Linux with support for `pidfd_open`, `openat2` (`RESOLVE_IN_ROOT`), and `SO_PEERPIDFD` (Linux 6.5 or newer), alongside `systemd`, `systemd-machined` reporting a nonzero `LeaderPIDFDId`, and access to the system D-Bus. Connecting requires host privileges sufficient to inspect `/proc/<leader>` and open the guest's `0700` runtime directory, which normally means running as host root.
+The host must provide `systemd-nspawn` on `x86_64` or `aarch64` Linux with `pidfd_open`, `openat2`, `SO_PEERPIDFD` (Linux 6.5 or newer), and `pidfs` (Linux 6.9 or newer). It also requires access to the system D-Bus and `systemd-machined` reporting a nonzero `LeaderPIDFDId` (systemd 258 or newer). Connecting requires host privileges sufficient to inspect `/proc/<leader>` and open the guest's `0700` runtime directory, which normally means running as host root.
 
 The guest rootfs must match the guest binary's architecture (`x86_64` or `aarch64`) and provide `/proc`, `/dev/null`, `/etc/passwd` (with `/etc/group` optional), and `/dev/ptmx` when PTY sessions are used. The `Boot=yes` init-candidate bind mount (`/lib/systemd/systemd`) must only be used on images without an existing systemd installation so that it never shadows an installed init binary.
 
-## Workspace crates
+## Getting started
 
-| Crate | Package | Role |
-| --- | --- | --- |
-| [`crates/guest-runtime`](crates/guest-runtime/README.md) | `lasper-guest-runtime` | Freestanding `no_std` guest executable providing the wrapper, session broker, per-connection guardian, worker setup, and optional `host0` DHCPv4 client. |
-| [`crates/guest-host-transport`](crates/guest-host-transport/README.md) | `lasper-guest-host-transport` | Tokio-based host API (`GuestClient`, `Session`, `MachineTarget`) for preparing, starting, streaming, and cleaning up guest executions. |
-| [`crates/guest-protocol`](crates/guest-protocol/README.md) | `lasper-guest-protocol` | Shared `no_std`, allocator-free framing, JSON codecs, Hello negotiation, bounded decode workspaces, and wire session state machine. |
-| [`crates/guest-test-client`](crates/guest-test-client/README.md) | `lasper-guest-test-client` | Standalone host CLI (`exec` and `shell`) and read-only diagnostic script for exercising a running container. |
-| [`crates/local-accounts`](crates/local-accounts/README.md) | `lasper-local-accounts` | `no_std` parser for `/etc/passwd` and `/etc/group` records without NSS or libc. |
-| [`crates/rootfs-path`](crates/rootfs-path/README.md) | `lasper-rootfs-path` | Guest-root path resolution built on `openat2` with `RESOLVE_IN_ROOT` and `RESOLVE_NO_MAGICLINKS`. |
+This guide covers `v0.1.0-preview.3`. Follow [Getting Started](docs/getting-started.md) to run a command in a disposable container, open a shell, and inspect a detached execution from a second client.
 
-## Documentation
+The standard build includes detached commands and interactive login. For managed PAM shells or automatic IPv4 configuration on `host0`, follow [Building the binaries](docs/development.md#building-the-binaries) and choose the corresponding runtime variant.
 
-| Document | Contents |
-| --- | --- |
-| [Getting Started](docs/getting-started.md) | End-to-end walkthrough covering `systemd-nspawn` setup, command execution, interactive shells, and diagnostics. |
-| [Guest Runtime Reference](docs/runtime.md) | Runtime CLI, startup modes (`--broker`, `wrap`, `Boot=yes`), `/var/opt/lasper` layout, account setup, timeouts, and exit codes. |
-| [IPv4 on `host0`](docs/network-ipv4.md) | Motivation, build and `.nspawn` setup, DHCPv4/IPv4LL/LLDP behavior, and `host0.lease`, `host0.status`, and `host0.log` formats. |
-| [Host Client API Guide](docs/client-api.md) | Using `lasper-guest-host-transport` in Rust applications, including target resolution, session states, I/O ownership, and error handling. |
-| [Wire Protocol Specification](docs/wire-protocol.md) | Control framing, `SCM_RIGHTS` descriptor transfer, JSON message schemas, `IdentityV1` verification, and wire state transitions. |
-| [Version & Capability Compatibility](docs/compatibility.md) | Protocol profiles, Hello version and feature negotiation, `--identify` artifact metadata, and schema evolution rules. |
-| [Memory & Stack Budgets](docs/memory-layout.md) | Fixed `no_std` decode scratch, metadata workspace layout, and guardian/worker memory mappings. |
-| [Development & Testing](docs/development.md) | Building static binaries, running unit, namespace, root, and DHCPv4 test suites, and verifying ELF layout. |
-| [Repository History](MIGRATION.md) | Standalone repository extraction reference from `LumieLynn/Lasper`. |
+### Download
 
-## Download
+Prebuilt Linux archives for `x86_64` and `aarch64` are published on [GitHub Releases](https://github.com/LumieLynn/lasper-guest-runtime/releases) and attached as workflow artifacts on successful [`main` CI runs](https://github.com/LumieLynn/lasper-guest-runtime/actions/workflows/ci.yml?query=branch%3Amain). Each archive includes the standard static guest runtime, the host test client, and `collect-diagnostics.sh`.
 
-Prebuilt Linux archives for `x86_64` and `aarch64` are published on [GitHub Releases](https://github.com/LumieLynn/lasper-guest-runtime/releases) and attached as workflow artifacts on successful [`main` CI runs](https://github.com/LumieLynn/lasper-guest-runtime/actions/workflows/ci.yml?query=branch%3Amain). Each archive includes the standard static `lasper-guest-runtime` binary, the static `lasper-guest-test-client` CLI, `collect-diagnostics.sh`, and offline copies of the user guides under `docs/`. Build from source if you need the optional `network-ipv4` DHCPv4 client.
+`v0.1.0-preview.1` and `v0.1.0-preview.2` lack detached execution, managed login, PAM shell sessions, and the `session` command. See [Release compatibility](docs/compatibility.md#release-compatibility) when upgrading the client and runtime separately.
 
 Verify the checksum and extract the archive from your download directory. The commands below use `x86_64`.
 
@@ -77,28 +30,68 @@ tar -xzf lasper-guest-runtime-linux-x86_64.tar.gz
 cd lasper-guest-runtime-linux-x86_64
 ```
 
-Continue with `docs/getting-started.md` inside the extracted directory, or read [Getting Started](docs/getting-started.md) directly in this repository.
+## Architecture
 
-## Build and test
+The [test client](crates/guest-test-client/README.md) queries `systemd-machined` and the host service manager over D-Bus. It supplies the registered machine leader and hosting unit to `lasper-guest-host-transport`, which pins the leader by `pidfd`, resolves the broker socket inside the guest root with `openat2`, and verifies the broker and worker against the target container.
 
-From the repository root, install the musl target for your guest architecture and build the test client and guest runtime. The example below builds for `x86_64`.
+```mermaid
+flowchart LR
+    subgraph Host["Linux Host (stays in host namespaces)"]
+        App["Host caller / lasper-guest-test-client"]
+        Transport["lasper-guest-host-transport"]
+        Machined["systemd-machined & systemd (D-Bus)"]
+        App --> Transport
+        App -. "query registration and unit cgroup" .-> Machined
+    end
 
-```sh
-rustup target add x86_64-unknown-linux-musl
-cargo build -p lasper-guest-test-client --locked
-cargo build-guest-runtime-x86-64
+    subgraph Guest["systemd-nspawn Container (non-systemd rootfs)"]
+        Init["/sbin/init (PID 1) or explicitly wrapped payload"]
+        Broker["lasper-guest-runtime broker"]
+        Guardian["guardian (1 per session)"]
+        Worker["worker -> command, login or PAM executor"]
+        Net["host0 DHCPv4 client (optional)"]
+
+        Init -. "forked before execve" .- Broker
+        Broker --> Guardian
+        Guardian --> Worker
+        Broker -. "network-ipv4 feature" .-> Net
+    end
+
+    Transport -. "list / inspect / stop" .-> Broker
+    Transport == "AF_UNIX control + SCM_RIGHTS (PTY/pipes, worker pidfd, identity socket)" ==> Guardian
 ```
 
-For `aarch64`, add `aarch64-unknown-linux-musl` and run `cargo build-guest-runtime-aarch64`. Append `-network-ipv4` to either Cargo alias (for example, `cargo build-guest-runtime-x86-64-network-ipv4`) to compile in the `host0` DHCPv4 client. All aliases and static-PIE linker flags are defined in [`.cargo/config.toml`](.cargo/config.toml).
+The broker starts a guardian for each execution connection. The guardian prepares a worker, passes the I/O descriptors to the host, and reaps descendants. For a managed execution the broker also accepts queries and stop requests over a separate socket. See [Execution Lifecycle](docs/execution-lifecycle.md) for what happens when the client disconnects or the primary process exits.
 
-Run formatting checks and the unprivileged workspace test suite from the repository root.
+## Documentation
 
-```sh
-cargo fmt --all -- --check
-cargo test --workspace --locked
-```
+| Document | Contents |
+| --- | --- |
+| [Getting Started](docs/getting-started.md) | End-to-end walkthrough covering `systemd-nspawn` setup, command execution, interactive shells, and diagnostics. |
+| [Development & Testing](docs/development.md) | Building both binaries, choosing optional features, running the test suites, and verifying ELF layout. |
+| [Execution Lifecycle](docs/execution-lifecycle.md) | Choosing a lifetime, interpreting launch and exit status, disconnecting terminals and tracking descendants by ID. |
+| [Guest Runtime Reference](docs/runtime.md) | Runtime CLI, startup modes (`--broker`, `wrap`, automatic wrapper), `/var/opt/lasper` layout, account setup, timeouts, and exit codes. |
+| [Managed Login](docs/login.md) | Guest authentication, PTY handoff, disconnect and process tree lifetime. |
+| [PAM Shell Sessions](docs/pam-shell.md) | Embedded glibc and musl executors, loader selection, guest PAM policy and launch diagnostics. |
+| [IPv4 on `host0`](docs/network-ipv4.md) | Motivation, build and `.nspawn` setup, DHCPv4/IPv4LL/LLDP behavior, and `host0.lease`, `host0.status`, and `host0.log` formats. |
+| [Host Client API Guide](docs/client-api.md) | Using `lasper-guest-host-transport` in Rust applications, including target resolution, session states, I/O ownership, and error handling. |
+| [Wire Protocol Specification](docs/wire-protocol.md) | Control framing, `SCM_RIGHTS` descriptor transfer, JSON message schemas, `IdentityV1` verification, and wire state transitions. |
+| [Version & Capability Compatibility](docs/compatibility.md) | Protocol profiles, Hello version and feature negotiation, `--identify` artifact metadata, and schema evolution rules. |
+| [Protocol Extensions](docs/protocol-extensions.md) | Login and shell negotiation, dependencies and request validation. |
+| [Memory & Stack Budgets](docs/memory-layout.md) | Fixed `no_std` decode scratch, metadata workspace layout, and guardian/worker memory mappings. |
+| [Repository History](MIGRATION.md) | Standalone repository extraction reference from `LumieLynn/Lasper`. |
 
-See [Development & Testing](docs/development.md) for the test suites that exercise Linux namespaces, root credential switching, PID 1 init handoff, and `host0` DHCPv4 networking.
+## Workspace crates
+
+| Crate | Package | Role |
+| --- | --- | --- |
+| [`crates/guest-runtime`](crates/guest-runtime/README.md) | `lasper-guest-runtime` | Freestanding `no_std` guest executable providing the wrapper, session broker, per-connection guardian, worker setup, optional PAM shell executors, and `host0` DHCPv4 client. |
+| [`crates/guest-host-transport`](crates/guest-host-transport/README.md) | `lasper-guest-host-transport` | Tokio-based host API (`GuestClient`, `Session`, `MachineTarget`) for preparing, starting, streaming, and cleaning up guest executions. |
+| [`crates/guest-protocol`](crates/guest-protocol/README.md) | `lasper-guest-protocol` | Shared `no_std`, allocator-free framing, JSON codecs, Hello negotiation, bounded decode workspaces, and wire session state machine. |
+| [`crates/guest-test-client`](crates/guest-test-client/README.md) | `lasper-guest-test-client` | Standalone host CLI (`exec`, `shell`, `shell-attached`, `login`, and `session`) and read-only diagnostic script for exercising a running container. |
+| [`crates/linux-parse`](crates/linux-parse/src/lib.rs) | `lasper-linux-parse` | Shared `no_std` parsers for ancillary data and `/proc/<pid>/stat`. |
+| [`crates/local-accounts`](crates/local-accounts/README.md) | `lasper-local-accounts` | `no_std` parser for `/etc/passwd` and `/etc/group` records without NSS or libc. |
+| [`crates/rootfs-path`](crates/rootfs-path/README.md) | `lasper-rootfs-path` | Guest-root path resolution built on `openat2` with `RESOLVE_IN_ROOT` and `RESOLVE_NO_MAGICLINKS`. |
 
 ## License
 

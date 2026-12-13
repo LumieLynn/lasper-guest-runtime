@@ -1,37 +1,54 @@
 # Development & Testing
 
-This guide covers workspace structure, static binary builds, local lint and test suites, and artifact verification for contributors working on Lasper Guest Runtime. All commands below run from the repository root.
-
-## Workspace overview
-
-| Crate | Key modules | Responsibility |
-| --- | --- | --- |
-| `lasper-guest-protocol` (`crates/guest-protocol`) | `control`, `messages`, `prepare`, `profile`, `session`, `identity`, `identity_channel` | `no_std`, `forbid(unsafe_code)` framing, JSON codecs, `Hello` negotiation, `PrepareDecodeStorage`, and `WireSessionState`. |
-| `lasper-guest-host-transport` (`crates/guest-host-transport`) | `target`, `connection`, `stream`, `readiness`, `preparation`, `identity`, `session`, `client`, `io`, `raw` | Async Tokio host SDK verifying container leaders, broker `SO_PEERPIDFD`, worker `pidfd`s, `SCM_CREDENTIALS`, leases, and PTY/pipe I/O. |
-| `lasper-guest-runtime` (`crates/guest-runtime`) | `main`, `entry_*`, `wrapper`, `broker`, `session`, `transport`, `linux`, `policy`, `network` | Freestanding `no_std` static Linux PIE implementing PID 1 / `wrap` handoff, the 32-slot broker, session guardians, account workers, and optional `host0` DHCPv4. |
-| `lasper-guest-test-client` (`crates/guest-test-client`) | `args`, `target`, `session`, `terminal`, `output`, `outcome` | Host CLI (`exec` and `shell`) using `zbus` to query `systemd-machined` and `systemd`. |
-| `lasper-local-accounts` (`crates/local-accounts`) | `passwd`, `group` | `no_std` line parser for `/etc/passwd` and `/etc/group` records. |
-| `lasper-rootfs-path` (`crates/rootfs-path`) | `RootfsAccess` | `openat2` (`RESOLVE_IN_ROOT \| RESOLVE_NO_MAGICLINKS`) path lookup relative to a pinned guest root directory FD. |
+Run the following commands from the repository root on Linux. The workspace uses the Rust toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml). With `rustup` installed, `rustup show` in the checkout selects that toolchain and installs the configured components.
 
 ## Building the binaries
 
-### Guest runtime static PIE
-
- Cargo aliases in [`.cargo/config.toml`](../.cargo/config.toml) build `lasper-guest-runtime` with the `guest-runtime` Cargo profile (`panic = "abort"`, `strip = "symbols"`, `opt-level = "z"`, fat LTO), enable the `runtime-bin` feature, and pass `-C linker=rust-lld -C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker`. On `aarch64`, the aliases also set `-zmax-page-size=65536` and `-zcommon-page-size=65536` so `GNU_RELRO` remains page-aligned on `16 KiB` and `64 KiB` page-size hosts.
-
-| Guest architecture | Rust target | Standard build | Build with `host0` DHCPv4 |
-| --- | --- | --- | --- |
-| `x86_64` | `x86_64-unknown-linux-musl` | `cargo build-guest-runtime-x86-64` | `cargo build-guest-runtime-x86-64-network-ipv4` |
-| `aarch64` | `aarch64-unknown-linux-musl` | `cargo build-guest-runtime-aarch64` | `cargo build-guest-runtime-aarch64-network-ipv4` |
-
-Install the matching musl target first with `rustup`, then run the desired alias.
+For the [Getting Started](getting-started.md#getting-the-binaries) walkthrough, build the host test client and **one** guest runtime variant. The following commands build the standard pair on an `x86_64` host.
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
+cargo build -p lasper-guest-test-client --locked
 cargo build-guest-runtime-x86-64
 ```
 
-Both the standard and `-network-ipv4` aliases for a given architecture write to `target/<target>/guest-runtime/lasper-guest-runtime`, so rebuild the variant you want before running binary-level tests or packaging.
+On `aarch64`, use `rustup target add aarch64-unknown-linux-musl` and `cargo build-guest-runtime-aarch64`. The test client builds for the host in either case.
+
+| Runtime features | x86_64 Cargo alias | aarch64 Cargo alias |
+| --- | --- | --- |
+| Standard | `cargo build-guest-runtime-x86-64` | `cargo build-guest-runtime-aarch64` |
+| [IPv4 on host0](network-ipv4.md) | `cargo build-guest-runtime-x86-64-network-ipv4` | `cargo build-guest-runtime-aarch64-network-ipv4` |
+| [PAM shell](#guest-runtime-with-pam-shell-sessions) | `cargo build-guest-runtime-x86-64-pam-shell` | `cargo build-guest-runtime-aarch64-pam-shell` |
+| PAM shell and IPv4 | `cargo build-guest-runtime-x86-64-pam-shell-network-ipv4` | `cargo build-guest-runtime-aarch64-pam-shell-network-ipv4` |
+
+All four aliases for one architecture write to the same path. Building another variant replaces the previous binary. The standard build supports interactive `login` through the automatic wrapper. Choose a PAM variant for managed `shell --user USER`.
+
+| Binary | Output path |
+| --- | --- |
+| Host test client | `target/debug/lasper-guest-test-client` |
+| x86_64 guest runtime | `target/x86_64-unknown-linux-musl/guest-runtime/lasper-guest-runtime` |
+| aarch64 guest runtime | `target/aarch64-unknown-linux-musl/guest-runtime/lasper-guest-runtime` |
+
+### Guest runtime with PAM shell sessions
+
+Use **[Zig](https://ziglang.org/download/) 0.15.2 or newer** for either PAM variant. CI pins Zig 0.15.2 on both architectures. The [build script](../crates/guest-runtime/build/shell.rs) checks the generated ELF files directly. Zig 0.14 can produce a static musl PIE even with `-dynamic`. Such an executor cannot load the guest's PAM library and fails the build check. The standard and IPv4-only builds require no Zig installation.
+
+Install Linux-PAM development headers and GNU `readelf` on the build host. On Debian or Ubuntu, install `libpam0g-dev` and `binutils`. Set `ZIG` to the executable if the desired version is outside `PATH`. Set `LASPER_PAM_HEADERS` to the directory **containing** `security/pam_appl.h` if the headers are outside `/usr/include`.
+
+For example, if the distribution's `zig` is older, run `export ZIG=/absolute/path/to/zig-0.15.2/zig` in the build shell. Check that the first command below reports version `0.15.2` or newer before building.
+
+```sh
+"${ZIG:-zig}" version
+test -r "${LASPER_PAM_HEADERS:-/usr/include}/security/pam_appl.h"
+readelf --version
+cargo build-guest-runtime-x86-64-pam-shell
+```
+
+Each PAM build compiles both the glibc and musl executors for the selected architecture. The outer runtime remains a static PIE. The guest supplies its own loader, libc, `libpam.so.0`, and PAM service configuration. See [PAM Shell Sessions](pam-shell.md) for loader selection and launch diagnostics.
+
+### Guest runtime static PIE
+
+Cargo aliases in [`.cargo/config.toml`](../.cargo/config.toml) build `lasper-guest-runtime` with the `guest-runtime` Cargo profile (`panic = "abort"`, `strip = "symbols"`, `opt-level = "z"`, fat LTO), enable the `runtime-bin` feature, and pass `-C linker=rust-lld -C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker`. On `aarch64`, the aliases also set `-zmax-page-size=65536` and `-zcommon-page-size=65536` so `GNU_RELRO` remains page-aligned on `16 KiB` and `64 KiB` page-size hosts.
 
 ### Host test client
 
@@ -41,6 +58,18 @@ For local development, `cargo build -p lasper-guest-test-client --locked` produc
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     cargo build -p lasper-guest-test-client --release --locked --target x86_64-unknown-linux-musl
 ```
+
+## Workspace overview
+
+| Crate | Key modules | Responsibility |
+| --- | --- | --- |
+| `lasper-guest-protocol` (`crates/guest-protocol`) | `connection`, `extension`, `identity`, `managed`, `profile`, `session` | `no_std`, `forbid(unsafe_code)` framing, capability negotiation, and message codecs. |
+| `lasper-guest-host-transport` (`crates/guest-host-transport`) | `target`, `connection`, `stream`, `readiness`, `preparation`, `identity`, `session`, `client`, `io`, `raw` | Async Tokio host SDK verifying container leaders, broker `SO_PEERPIDFD`, worker `pidfd`s, `SCM_CREDENTIALS`, leases, and PTY/pipe I/O. |
+| `lasper-guest-runtime` (`crates/guest-runtime`) | `main`, `entry_*`, `wrapper`, `broker`, `session`, `transport`, `linux`, `policy`, `network` | Freestanding `no_std` static Linux PIE implementing PID 1 / `wrap` handoff, the broker and session guardians, optional PAM shell executors, and `host0` DHCPv4. |
+| `lasper-guest-test-client` (`crates/guest-test-client`) | `args`, `target`, `session`, `terminal`, `output`, `outcome` | Host CLI (`exec`, `shell`, `shell-attached`, `login`, and `session`) using `zbus` to query `systemd-machined` and `systemd`. |
+| `lasper-linux-parse` (`crates/linux-parse`) | `ancillary`, `proc_stat` | Shared `no_std` parsers for control messages and `/proc/<pid>/stat`. |
+| `lasper-local-accounts` (`crates/local-accounts`) | `passwd`, `group` | `no_std` line parser for `/etc/passwd` and `/etc/group` records. |
+| `lasper-rootfs-path` (`crates/rootfs-path`) | `RootfsAccess` | `openat2` (`RESOLVE_IN_ROOT \| RESOLVE_NO_MAGICLINKS`) path lookup relative to a pinned guest root directory FD. |
 
 ## Running lints and tests
 
@@ -108,7 +137,27 @@ cargo test -p lasper-guest-runtime --features network-ipv4 --test network-ipv4 -
     --sudo --binary target/x86_64-unknown-linux-musl/guest-runtime/lasper-guest-runtime
 ```
 
-The full cross-architecture test matrix (`x86_64` and `aarch64`, both `standard` and `network-ipv4` variants) is defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+### PAM wrapper suite and CI coverage
+
+On a native x86_64 Ubuntu runner, install `libpam0g-dev`, `libpam-modules`, binutils and Zig 0.15.2 or newer. Build the matching variant immediately before the test.
+
+```sh
+cargo build-guest-runtime-x86-64-pam-shell
+RUNTIME_BINARY=target/x86_64-unknown-linux-musl/guest-runtime/lasper-guest-runtime
+cargo test -p lasper-guest-runtime --test wrapper --features pam-shell --locked -- \
+    --sudo --pam-shell --binary "$RUNTIME_BINARY"
+```
+
+[CI](../.github/workflows/ci.yml) runs each row on both x86_64 and aarch64.
+
+| Variant | Common runtime suites | PAM wrapper | IPv4 suite |
+| --- | --- | --- | --- |
+| Standard | Yes | — | — |
+| `network-ipv4` | Yes | — | Yes |
+| `pam-shell` | Yes | Yes | — |
+| `pam-shell-network-ipv4` | Yes | Yes | Yes |
+
+Both PAM variants check the two embedded ELFs at build time. The wrapper fixture exercises the runner's glibc and Linux-PAM. Testing the musl path end to end requires a musl guest with PAM. Only standard builds on `main` produce release archives.
 
 ## Verifying ELF layout and packaging releases
 
